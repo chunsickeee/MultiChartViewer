@@ -1,0 +1,144 @@
+import { CandleBar, SymbolInfo, TickerQuote, Timeframe } from './chart';
+
+export interface ElectronKisStatus {
+  configured: boolean;
+  isPaper: boolean;
+}
+
+export interface ElectronKisConfigInput {
+  appKey: string;
+  appSecret: string;
+  isPaper: boolean;
+}
+
+export interface ElectronBinanceStatus {
+  configured: boolean;
+  useTestnet: boolean;
+  apiKeyPreview?: string;
+}
+
+export interface ElectronBinanceConfigInput {
+  apiKey: string;
+  apiSecret: string;
+  useTestnet?: boolean;
+}
+
+export interface ElectronBinanceCatalogResponse {
+  symbols: SymbolInfo[];
+  updatedAt: number;
+  fromCache: boolean;
+}
+
+export interface ElectronCandleCacheKey {
+  source: string;
+  symbol: string;
+  timeframe: Timeframe;
+}
+
+export interface ElectronCandleCacheEntry {
+  version: number;
+  source: string;
+  symbol: string;
+  timeframe: string;
+  isLive: boolean;
+  updatedAt: number;
+  bars: CandleBar[];
+}
+
+export interface ElectronTrayPrefs {
+  minimizeToTray: boolean;
+  closeToTray: boolean;
+}
+
+export interface ElectronYahooChartResponse {
+  bars: CandleBar[];
+  meta: {
+    symbol: string;
+    currency?: string;
+    exchangeName?: string;
+    shortName?: string;
+    regularMarketPrice?: number;
+    chartPreviousClose?: number;
+    previousClose?: number;
+    regularMarketVolume?: number;
+  };
+}
+
+export interface ElectronAPI {
+  isElectron: boolean;
+  platform: string;
+  kis: {
+    getStatus: () => Promise<ElectronKisStatus>;
+    saveConfig: (config: ElectronKisConfigInput) => Promise<ElectronKisStatus>;
+    getDailyChart: (
+      symbol: string,
+      period: 'D' | 'W' | 'M' | 'Y',
+      startDate?: string,
+      endDate?: string
+    ) => Promise<unknown>;
+    getMinuteChart: (symbol: string, hour: string) => Promise<unknown>;
+    getDailyMinuteChart?: (symbol: string, dateYmd: string, hour: string) => Promise<unknown>;
+    getQuote: (symbol: string) => Promise<unknown>;
+    getUsDailyChart: (
+      symbol: string,
+      excd: 'NAS' | 'NYS' | 'AMS',
+      gubn: '0' | '1' | '2',
+      bymd?: string
+    ) => Promise<unknown>;
+    getUsMinuteChart: (
+      symbol: string,
+      excd: 'NAS' | 'NYS' | 'AMS',
+      nmin: string,
+      keyb?: string
+    ) => Promise<unknown>;
+    getUsQuote: (symbol: string, excd: 'NAS' | 'NYS' | 'AMS') => Promise<unknown>;
+  };
+  candleCache?: {
+    get: (key: ElectronCandleCacheKey) => Promise<ElectronCandleCacheEntry | null>;
+    upsert: (
+      key: ElectronCandleCacheKey,
+      bars: CandleBar[],
+      isLive: boolean
+    ) => Promise<CandleBar[]>;
+    clear: (key?: ElectronCandleCacheKey) => Promise<void>;
+  };
+  binance?: {
+    getStatus: () => Promise<ElectronBinanceStatus>;
+    saveConfig: (config: ElectronBinanceConfigInput) => Promise<ElectronBinanceStatus>;
+  };
+  symbolCatalog?: {
+    getBinance: (forceRefresh?: boolean) => Promise<ElectronBinanceCatalogResponse>;
+  };
+  yahoo?: {
+    searchSymbols: (
+      query: string,
+      market?: 'ALL' | 'YAHOO_US' | 'YAHOO_KR'
+    ) => Promise<SymbolInfo[]>;
+    getChart: (
+      symbol: string,
+      interval: string,
+      params: { range?: string; period1?: number; period2?: number }
+    ) => Promise<ElectronYahooChartResponse>;
+    getQuotes: (symbols: string[]) => Promise<Record<string, TickerQuote>>;
+  };
+  windowControls: {
+    reloadApp?: () => Promise<boolean>;
+    setTheme?: (theme: 'light' | 'dark') => Promise<'light' | 'dark'>;
+    openExternal?: (url: string) => Promise<boolean>;
+    toggleFullscreen: () => Promise<boolean>;
+    minimizeToTray?: () => Promise<boolean>;
+    getTrayPrefs?: () => Promise<ElectronTrayPrefs>;
+    saveTrayPrefs?: (prefs: Partial<ElectronTrayPrefs>) => Promise<ElectronTrayPrefs>;
+  };
+  notifications?: {
+    sendAlert: (payload: { title: string; body: string }) => Promise<boolean>;
+  };
+}
+
+declare global {
+  interface Window {
+    electronAPI?: ElectronAPI;
+  }
+}
+
+export {};

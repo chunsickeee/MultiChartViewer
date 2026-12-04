@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Loading MultiChartViewer</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Noto Sans KR', 'Segoe UI', sans-serif;
+        user-select: none;
+        -webkit-app-region: drag;
+      }
+      .card {
+        width: 260px;
+        height: 295px;
+        margin: 10px auto;
+        border-radius: 16px;
+        background: #131722;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.52);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        padding: 16px;
+      }
+      .media-wrap {
+        width: 204px;
+        height: 204px;
+        border-radius: 12px;
+        overflow: hidden;
+        background: #0b0e14;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .media-wrap img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 204px;
+        color: #d1d4dc;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .brand {
+        color: #ffffff;
+        font-weight: 700;
+      }
+      .status {
+        color: #868993;
+        font-size: 11px;
+        font-weight: 500;
+      }
+      .progress-track {
+        width: 204px;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+      }
+      .progress-bar {
+        width: 45%;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #2962ff, #089981);
+        animation: indeterminate 1.15s ease-in-out infinite;
+      }
+      @keyframes indeterminate {
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(240%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="media-wrap">
+        <img id="splash-img" alt="MultiChartViewer Loading" />
+      </div>
+      <div class="title-row">
+        <span class="brand">MultiChartViewer</span>
+        <span class="status">Loading...</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-bar"></div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var file = params.get('img') || 'splash-01.gif';
+        var safeFile = file.replace(/[\\/?#]/g, '');
+        document.getElementById('splash-img').src = './splash/' + safeFile;
+      })();
+    </script>
+  </body>
+</html>

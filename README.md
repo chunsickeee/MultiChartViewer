@@ -1,1 +1,44 @@
 # MultiChartViewer
+
+**MultiChartViewer**는 Apache 2.0 오픈소스 차트 라이브러리인 `lightweight-charts`를 기반으로 싱글 차트(`1×1`) 및 멀티 레이아웃(`1×2`, `2×1`, `2×2`, `2×3`)과 **Binance 공개 API (REST + Combined WebSocket)**, **Yahoo Finance**를 연동한 **Electron PC 데스크톱 차트 애플리케이션**입니다.
+
+---
+
+## 주요 기능
+
+- **멀티 레이아웃 & 동기화**: `1×1`, `1×2`, `2×1`, `2×2`, `2×3` 분할 뷰, 차트 간 십자선 및 타임프레임 동기화
+- **차트 스타일 전환**: `Bars`, `Candles`, `Hollow candles`, `Line`, `Line with markers`, `Step line`, `Area`, `Baseline`, `Columns`, `Heikin Ashi`
+- **보조지표 & 드로잉 도구**: 이동평균선(`MA 5/20/60/120`), 볼린저 밴드(`BB`), 일목균형표(`Ichimoku Cloud`), `RSI (14)`, `ADX / DMI (14)`, 거래량, 추세선/피보나치/텍스트/자석 모드 등 드로잉 툴바
+- **관심종목(Watchlist) & 실시간 시세**: Binance 전체 심볼 카탈로그 디스크 캐시 검색, 사용자 섹션 추가·이름 변경·접기·드래그 정렬, WebSocket 실시간 등락 틱 플래시
+- **가격 알림(Alerts) & 시스템 트레이**: 목표가 교차 실시간 감지, Windows 시스템 알림 발송, 미확인 로그 레드닷 배지, 최소화/닫기 시 시스템 트레이 상주
+- **로컬 캔들 캐싱 및 포터블 저장**: `userData`(`MultiChartViewer-Data` / `portable-data`)에 과거 봉·카탈로그·설정·워크스페이스 상태 증분 캐싱
+
+---
+
+## 실행 및 빌드 방법
+
+### 1) 데스크톱 앱 개발 모드 실행 (Electron + Vite HMR)
+```bash
+npm install
+npm run dev:electron
+```
+
+### 2) 프로덕션 빌드 (TypeScript + Vite + Electron 메인)
+```bash
+npm run build
+```
+
+### 3) Windows 무설치(ZIP) 패키징
+```bash
+npm run dist
+```
+빌드 결과물은 `release/` 폴더에 생성됩니다 (`MultiChartViewer-<version>-portable.zip` 및 `win-unpacked/MultiChartViewer.exe`). 압축을 한 번만 풀고 `MultiChartViewer.exe`를 실행하면 대기 시간 없이 즉시 실행되며, 데이터는 같은 폴더의 `MultiChartViewer-Data/`에 저장됩니다.
+
+---
+
+## 면책 조항 및 라이선스 고지 (Disclaimer & Notice)
+
+- **독립 프로젝트 고지**: **MultiChartViewer**는 TradingView와 제휴, 후원, 승인 또는 공식적인 관련이 없는 개인/오픈소스 데스크톱 차트 프로젝트입니다. UI 구성은 일반적인 금융 차트 도구의 작업 흐름을 참고하여 자체 구현되었으며, 외부 서비스의 유료 기능이나 비공개 API를 우회·복제하지 않습니다.
+- **오픈소스 라이브러리**: 차트 렌더링 엔진으로 TradingView가 **Apache License 2.0**으로 공개한 `lightweight-charts`를 사용하며, Electron, React, Lucide Icons 등의 오픈소스 패키지를 포함합니다.
+- **데이터 및 투자 면책**: 본 애플리케이션은 **Binance 공개 시세 API** 및 **Yahoo Finance / Naver 공개 시세·검색 엔드포인트**를 통해 조회한 시세 정보를 시각화할 뿐, 어떠한 투자 조언·매매 권유도 제공하지 않습니다. 시세 지연, 네트워크 오류 또는 소프트웨어 오작동으로 인해 발생하는 결과에 대해 작성자는 책임을 지지 않습니다.
+- **제3자 상표 및 아이콘**: 앱 내에 표시되는 각 암호화폐·거래소·기업 심볼 로고는 CoinCap Assets 및 [Elbstream / Parqet Logo API](https://elbstream.com) 등을 통해 조회되며, 해당 상표권과 저작권은 각 원권리자에게 귀속됩니다.
