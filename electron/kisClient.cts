@@ -1,10 +1,21 @@
+import { safeStorage } from 'electron';
 import fs from 'fs';
 import path from 'path';
+import { readJsonFile, writeJsonFileSafe } from './jsonStore.cjs';
 
 export interface KisConfig {
   appKey: string;
   appSecret: string;
   isPaper: boolean;
+}
+
+export interface KisStatus {
+  configured: boolean;
+  isPaper: boolean;
+  /** Stored keys exist but could not be decrypted (e.g. portable folder moved to another PC/user). */
+  needsReentry?: boolean;
+  /** Keys are kept in plaintext because OS encryption is unavailable. */
+  insecureStorage?: boolean;
 }
 
 interface KisTokenCache {
@@ -13,20 +24,50 @@ interface KisTokenCache {
   configHash: string;
 }
 
-export class KisClient {
-  private configPath: string;
-  private envPath: string;
-  private tokenCache: KisTokenCache | null = null;
+interface StoredKisConfigV2 {
+  version: 2;
+  encrypted: boolean;
+  appKey: string;
+  appSecret: string;
+  isPaper: boolean;
+}
 
-  constructor(userDataDir: string, appRootDir: string) {
+interface LegacyKisConfig {
+  appKey?: string;
+  appSecret?: string;
+  isPaper?: boolean;
+}
+
+const REQUEST_TIMEOUT_MS = 10_000;
+
+function encryptValue(value: string): { encrypted: boolean; value: string } {
+  if (value && safeStorage.isEncryptionAvailable()) {
+    return { encrypted: true, value: safeStorage.encryptString(value).toString('base64') };
+  }
+  return { encrypted: false, value };
+}
+
+function decryptValue(value: string, encrypted: boolean): string {
+  if (!encrypted || !value) return value;
+  return safeStorage.decryptString(Buffer.from(value, 'base64'));
+}
+
+export class KisClient {
+  private readonly configPath: string;
+  private readonly envCandidates: string[];
+  private tokenCache: KisTokenCache | null = null;
+  private cachedConfig: { config: KisConfig; status: KisStatus } | null = null;
+
+  constructor(userDataDir: string, envSearchDirs: string[]) {
     this.configPath = path.join(userDataDir, 'kis-config.json');
-    this.envPath = path.join(appRootDir, '.env');
+    this.envCandidates = envSearchDirs.map((dir) => path.join(dir, '.env'));
   }
 
   private readEnvFallback(): Partial<KisConfig> {
-    if (!fs.existsSync(this.envPath)) return {};
+    const envPath = this.envCandidates.find((p) => fs.existsSync(p));
+    if (!envPath) return {};
     try {
-      const content = fs.readFileSync(this.envPath, 'utf-8');
+      const content = fs.readFileSync(envPath, 'utf-8');
       const map: Record<string, string> = {};
       for (const line of content.split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -47,55 +88,100 @@ export class KisClient {
     }
   }
 
-  public getConfig(): KisConfig {
-    if (fs.existsSync(this.configPath)) {
+  private writeStored(config: KisConfig): boolean {
+    const key = encryptValue(config.appKey);
+    const secret = encryptValue(config.appSecret);
+    const stored: StoredKisConfigV2 = {
+      version: 2,
+      encrypted: key.encrypted && secret.encrypted,
+      appKey: key.encrypted && secret.encrypted ? key.value : config.appKey,
+      appSecret: key.encrypted && secret.encrypted ? secret.value : config.appSecret,
+      isPaper: config.isPaper,
+    };
+    return writeJsonFileSafe(this.configPath, stored);
+  }
+
+  private loadConfig(): { config: KisConfig; status: KisStatus } {
+    if (this.cachedConfig) return this.cachedConfig;
+
+    const raw = readJsonFile<Partial<StoredKisConfigV2> & LegacyKisConfig>(this.configPath);
+    let result: { config: KisConfig; status: KisStatus } | null = null;
+
+    if (raw && raw.version === 2) {
+      const isPaper = Boolean(raw.isPaper);
       try {
-        const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf-8')) as Partial<KisConfig>;
-        if (parsed.appKey && parsed.appSecret) {
-          return {
-            appKey: parsed.appKey,
-            appSecret: parsed.appSecret,
-            isPaper: Boolean(parsed.isPaper),
+        const appKey = decryptValue(String(raw.appKey ?? ''), Boolean(raw.encrypted));
+        const appSecret = decryptValue(String(raw.appSecret ?? ''), Boolean(raw.encrypted));
+        if (appKey && appSecret) {
+          result = {
+            config: { appKey, appSecret, isPaper },
+            status: {
+              configured: true,
+              isPaper,
+              insecureStorage: !raw.encrypted,
+            },
           };
         }
-      } catch {
-        // Fallback to .env
+      } catch (err) {
+        console.warn('[kis] Stored credentials could not be decrypted:', err);
+        result = {
+          config: { appKey: '', appSecret: '', isPaper },
+          status: { configured: false, isPaper, needsReentry: true },
+        };
+      }
+    } else if (raw && raw.appKey && raw.appSecret) {
+      // Legacy plaintext file → migrate to encrypted v2 format.
+      const config: KisConfig = {
+        appKey: String(raw.appKey),
+        appSecret: String(raw.appSecret),
+        isPaper: Boolean(raw.isPaper),
+      };
+      this.writeStored(config);
+      result = {
+        config,
+        status: {
+          configured: true,
+          isPaper: config.isPaper,
+          insecureStorage: !safeStorage.isEncryptionAvailable(),
+        },
+      };
+    }
+
+    if (!result || !result.status.configured) {
+      // No usable stored keys (none saved, or undecryptable on this machine) → .env fallback.
+      const envCfg = this.readEnvFallback();
+      const config: KisConfig = {
+        appKey: envCfg.appKey ?? '',
+        appSecret: envCfg.appSecret ?? '',
+        isPaper: Boolean(envCfg.isPaper),
+      };
+      if (config.appKey && config.appSecret) {
+        result = { config, status: { configured: true, isPaper: config.isPaper } };
+      } else if (!result) {
+        result = { config, status: { configured: false, isPaper: config.isPaper } };
       }
     }
 
-    const envCfg = this.readEnvFallback();
-    return {
-      appKey: envCfg.appKey ?? '',
-      appSecret: envCfg.appSecret ?? '',
-      isPaper: Boolean(envCfg.isPaper),
-    };
+    this.cachedConfig = result;
+    return result;
   }
 
-  public saveConfig(next: KisConfig): { configured: boolean; isPaper: boolean } {
-    fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-    fs.writeFileSync(
-      this.configPath,
-      JSON.stringify(
-        {
-          appKey: next.appKey.trim(),
-          appSecret: next.appSecret.trim(),
-          isPaper: Boolean(next.isPaper),
-        },
-        null,
-        2
-      ),
-      'utf-8'
-    );
+  public saveConfig(next: KisConfig): KisStatus {
+    const config: KisConfig = {
+      appKey: String(next.appKey ?? '').trim(),
+      appSecret: String(next.appSecret ?? '').trim(),
+      isPaper: Boolean(next.isPaper),
+    };
+    if (!this.writeStored(config)) {
+      throw new Error('KIS 설정 파일을 저장하지 못했습니다. 데이터 폴더 쓰기 권한을 확인해 주세요.');
+    }
     this.tokenCache = null;
+    this.cachedConfig = null;
     return this.getStatus();
   }
 
-  public getStatus(): { configured: boolean; isPaper: boolean } {
-    const cfg = this.getConfig();
-    return {
-      configured: Boolean(cfg.appKey && cfg.appSecret),
-      isPaper: cfg.isPaper,
-    };
+  public getStatus(): KisStatus {
+    return { ...this.loadConfig().status };
   }
 
   private getBaseUrl(isPaper: boolean): string {
@@ -127,6 +213,7 @@ export class KisClient {
         appkey: cfg.appKey,
         appsecret: cfg.appSecret,
       }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -148,7 +235,7 @@ export class KisClient {
     trId: string,
     params: Record<string, string>
   ): Promise<unknown> {
-    const cfg = this.getConfig();
+    const { config: cfg } = this.loadConfig();
     const token = await this.getAccessToken(cfg);
     const qs = new URLSearchParams(params);
     const url = `${this.getBaseUrl(cfg.isPaper)}${endpoint}?${qs}`;
@@ -161,6 +248,7 @@ export class KisClient {
         appsecret: cfg.appSecret,
         tr_id: trId,
       },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
     if (!res.ok) {

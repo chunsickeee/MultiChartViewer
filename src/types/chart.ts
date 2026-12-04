@@ -91,12 +91,21 @@ export interface ChartPaneConfig {
   autoScale?: boolean;
 }
 
+/**
+ * Where the bars currently on screen came from.
+ * - `live`: fresh data from the provider (real-time updates attached)
+ * - `cached`: real historical data from the local cache, but the provider could not be reached
+ * - `demo`: simulated data (KIS keys not configured) — never used for alerts
+ */
+export type MarketDataMode = 'live' | 'cached' | 'demo';
+
 export interface TickerQuote {
   symbol: string;
   last: number;
   change: number;
   changePercent: number;
   volume: number;
+  /** True only for real, fresh provider prices. Alerts ignore quotes where this is false. */
   isLive: boolean;
 }
 

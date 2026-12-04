@@ -9,7 +9,9 @@ import {
   Pencil,
   X,
 } from 'lucide-react';
-import { AlertLogEntry, PriceAlert, SymbolInfo, TickerQuote, WatchlistEntry } from '../types/chart';
+import { AlertLogEntry, PriceAlert, SymbolInfo, WatchlistEntry } from '../types/chart';
+import { quoteKey } from '../services/dataSources/types';
+import { useQuotes } from '../state/quoteStore';
 import { formatPrice, formatVolume } from '../utils/indicators';
 import { AlertsPanel } from './AlertsPanel';
 import { SymbolIcon } from './SymbolIcon';
@@ -18,7 +20,6 @@ export type RightPanelMode = 'watchlist' | 'alerts' | null;
 
 interface WatchlistPanelProps {
   entries: WatchlistEntry[];
-  quotes: Record<string, TickerQuote>;
   activeSymbol: SymbolInfo;
   alerts: PriceAlert[];
   alertLogs: AlertLogEntry[];
@@ -79,7 +80,6 @@ function SectionDividerIcon() {
 
 export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   entries,
-  quotes,
   activeSymbol,
   alerts,
   alertLogs,
@@ -101,6 +101,8 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   onReorderEntries,
   onOpenSearch,
 }) => {
+  // Subscribes only this panel to the quote store (100ms batches), not the whole App.
+  const quotes = useQuotes();
   const [contextMenu, setContextMenu] = useState<WatchlistContextMenuState>(null);
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -120,8 +122,9 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
   const flashTimersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
+    const timers = flashTimersRef.current;
     return () => {
-      for (const timerId of Object.values(flashTimersRef.current)) {
+      for (const timerId of Object.values(timers)) {
         window.clearTimeout(timerId);
       }
     };
@@ -134,7 +137,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
       if (entry.kind !== 'symbol') continue;
       const item = entry.symbolInfo;
       const symbolKey = `${item.source}:${item.symbol}`;
-      const q = quotes[item.symbol];
+      const q = quotes[quoteKey(item)];
       if (!q || !Number.isFinite(q.last)) continue;
 
       const nextFormatted = formatPrice(q.last, item.precision);
@@ -312,7 +315,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
     dragSessionRef.current = { currentIdx: idx, startY: e.clientY, active: false };
   };
 
-  const activeQuote = quotes[activeSymbol.symbol];
+  const activeQuote = quotes[quoteKey(activeSymbol)];
 
   let inCollapsedSection = false;
 
@@ -454,7 +457,7 @@ export const WatchlistPanel: React.FC<WatchlistPanelProps> = ({
 
               const item = entry.symbolInfo;
               const symbolKey = `${item.source}:${item.symbol}`;
-              const q = quotes[item.symbol];
+              const q = quotes[quoteKey(item)];
               const isSelected =
                 item.symbol === activeSymbol.symbol && item.source === activeSymbol.source;
               const isContextTargeted =

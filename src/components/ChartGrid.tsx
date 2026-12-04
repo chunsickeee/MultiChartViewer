@@ -41,7 +41,12 @@ interface ChartGridProps {
   onSelectPane: (id: string) => void;
   onOpenSymbolSearch: (id: string) => void;
   onCrosshairTimeChange: (paneId: string, time: number | null) => void;
-  onLatestPrice: (symbol: string, lastBar: CandleBar, prevClose: number) => void;
+  onLatestPrice: (
+    symbolInfo: SymbolInfo,
+    lastBar: CandleBar,
+    prevClose: number,
+    isLive: boolean
+  ) => void;
   onInitialBarsLoaded?: (paneId: string) => void;
   registerRangeHandler: (
     paneId: string,

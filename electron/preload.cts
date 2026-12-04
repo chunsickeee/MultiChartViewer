@@ -1,18 +1,20 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-export interface KisConfigInput {
+// Runs with `sandbox: true`: only `electron` (contextBridge/ipcRenderer) may be required here.
+
+interface KisConfigInput {
   appKey: string;
   appSecret: string;
   isPaper: boolean;
 }
 
-export interface CandleCacheKeyInput {
+interface CandleCacheKeyInput {
   source: string;
   symbol: string;
   timeframe: string;
 }
 
-export interface CachedCandleBarInput {
+interface CachedCandleBarInput {
   time: number;
   open: number;
   high: number;
@@ -21,15 +23,30 @@ export interface CachedCandleBarInput {
   volume: number;
 }
 
-export interface BinanceConfigInput {
-  apiKey: string;
-  apiSecret: string;
-  useTestnet?: boolean;
-}
+type FlushHandler = () => Promise<void> | void;
+const flushHandlers = new Set<FlushHandler>();
+
+ipcRenderer.on('app:flush-request', async (_event, id: number) => {
+  await Promise.allSettled(Array.from(flushHandlers).map((fn) => Promise.resolve().then(fn)));
+  ipcRenderer.send('app:flush-complete', id);
+});
 
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   platform: process.platform,
+  app: {
+    /** Registers a handler the main process awaits before quit/reload/update. */
+    onFlushRequest: (handler: FlushHandler) => {
+      flushHandlers.add(handler);
+      return () => {
+        flushHandlers.delete(handler);
+      };
+    },
+  },
+  state: {
+    getAll: () => ipcRenderer.invoke('state:get-all'),
+    set: (key: string, rawJson: string) => ipcRenderer.invoke('state:set', key, rawJson),
+  },
   kis: {
     getStatus: () => ipcRenderer.invoke('kis:status'),
     saveConfig: (config: KisConfigInput) => ipcRenderer.invoke('kis:save-config', config),
@@ -61,13 +78,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   candleCache: {
     get: (key: CandleCacheKeyInput) => ipcRenderer.invoke('cache:get-candles', key),
-    upsert: (key: CandleCacheKeyInput, bars: CachedCandleBarInput[], isLive: boolean) =>
-      ipcRenderer.invoke('cache:upsert-candles', key, bars, isLive),
+    upsert: (key: CandleCacheKeyInput, bars: CachedCandleBarInput[]) =>
+      ipcRenderer.invoke('cache:upsert-candles', key, bars),
+    replace: (key: CandleCacheKeyInput, bars: CachedCandleBarInput[]) =>
+      ipcRenderer.invoke('cache:replace-candles', key, bars),
     clear: (key?: CandleCacheKeyInput) => ipcRenderer.invoke('cache:clear-candles', key),
   },
   binance: {
-    getStatus: () => ipcRenderer.invoke('binance:status'),
-    saveConfig: (config: BinanceConfigInput) => ipcRenderer.invoke('binance:save-config', config),
+    getKlines: (
+      symbol: string,
+      interval: string,
+      limit: number,
+      range?: { startTime?: number; endTime?: number }
+    ) => ipcRenderer.invoke('binance:klines', symbol, interval, limit, range),
+    getTickers: (symbols: string[]) => ipcRenderer.invoke('binance:tickers', symbols),
   },
   symbolCatalog: {
     getBinance: (forceRefresh = false) => ipcRenderer.invoke('catalog:binance', forceRefresh),

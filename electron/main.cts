@@ -2,6 +2,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  IpcMainInvokeEvent,
   Menu,
   nativeImage,
   NativeImage,
@@ -13,9 +14,12 @@ import {
 } from 'electron';
 import fs from 'fs';
 import path from 'path';
-import { BinanceClient, BinanceConfig } from './binanceClient.cjs';
+import { pathToFileURL } from 'url';
+import { BinanceClient } from './binanceClient.cjs';
 import { CandleCacheKey, CandleCacheStore, CachedCandleBar } from './candleCache.cjs';
+import { readJsonFile, writeJsonFileSafe } from './jsonStore.cjs';
 import { KisClient, KisConfig } from './kisClient.cjs';
+import { StateStore } from './stateStore.cjs';
 import { SymbolCatalogStore } from './symbolCatalog.cjs';
 import { createAppTrayIcon } from './trayIcon.cjs';
 import { PortableUpdater, UpdaterPrefs } from './updater.cjs';
@@ -23,8 +27,8 @@ import { YahooClient } from './yahooClient.cjs';
 
 /**
  * Resolves a portable `userData` directory beside the executable (or workspace in dev)
- * so candle caches, KIS config, and Chromium storage (`localStorage`) move together.
- * Falls back silently to Electron's default `userData` if the target folder is read-only.
+ * so candle caches, KIS config, and workspace state move together.
+ * Falls back to Electron's default `userData` if the target folder is read-only.
  */
 function configurePortableUserDataPath(): void {
   const portableBase = process.env.PORTABLE_EXECUTABLE_DIR
@@ -39,8 +43,8 @@ function configurePortableUserDataPath(): void {
     fs.writeFileSync(probeFile, '');
     fs.unlinkSync(probeFile);
     app.setPath('userData', portableBase);
-  } catch {
-    // Keep default AppData path if portable directory is not writable
+  } catch (err) {
+    console.warn('[main] Portable data folder is not writable, using default userData:', err);
   }
 }
 
@@ -70,6 +74,46 @@ let splashWindow: BrowserWindow | null = null;
 let splashStartedAt = 0;
 let tray: Tray | null = null;
 let appIcon: NativeImage | null = null;
+
+function getRendererIndexPath(): string {
+  return path.join(__dirname, '../dist/index.html');
+}
+
+function loadRenderer(win: BrowserWindow): void {
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devServerUrl) {
+    void win.loadURL(devServerUrl);
+  } else {
+    void win.loadFile(getRendererIndexPath());
+  }
+}
+
+/** Only the app's own page may be loaded in the main window. */
+function isAppUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+    if (devServerUrl) {
+      return url.origin === new URL(devServerUrl).origin;
+    }
+    const indexUrl = pathToFileURL(getRendererIndexPath());
+    const norm = (p: string) => decodeURIComponent(p).replace(/\\/g, '/').toLowerCase();
+    return url.protocol === 'file:' && norm(url.pathname) === norm(indexUrl.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function openExternalSafe(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    void shell.openExternal(url.toString());
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function resolveSplashPaths(): { htmlPath: string; mediaDir: string } {
   const distHtml = path.join(__dirname, '../dist/splash.html');
@@ -124,6 +168,7 @@ function createSplashWindow(): void {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
   });
 
@@ -150,21 +195,44 @@ function closeSplashAndShowMain(): void {
   }
 }
 
-function reloadMainWindow(): void {
+/**
+ * Asks the renderer to persist pending state (debounced workspace writes, dirty real-time candles)
+ * and waits for the acknowledgement, bounded by a timeout so quit/reload never hangs.
+ */
+let flushRequestSeq = 0;
+const pendingFlushAcks = new Map<number, () => void>();
+
+function requestRendererFlush(timeoutMs = 2000): Promise<void> {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || win.webContents.isCrashed()) return Promise.resolve();
+  const id = ++flushRequestSeq;
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingFlushAcks.delete(id);
+      resolve();
+    }, timeoutMs);
+    pendingFlushAcks.set(id, () => {
+      clearTimeout(timer);
+      pendingFlushAcks.delete(id);
+      resolve();
+    });
+    win.webContents.send('app:flush-request', id);
+  });
+}
+
+async function reloadMainWindow(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
     return;
   }
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (mainWindow.webContents.isCrashed()) {
-    if (devServerUrl) {
-      void mainWindow.loadURL(devServerUrl);
-    } else {
-      void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
-    }
+    loadRenderer(mainWindow);
     return;
   }
-  mainWindow.webContents.reloadIgnoringCache();
+  await requestRendererFlush();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.reloadIgnoringCache();
+  }
 }
 
 function resolveAppIcon(): NativeImage {
@@ -185,12 +253,14 @@ function resolveAppIcon(): NativeImage {
   }
   return createAppTrayIcon();
 }
+
 interface WindowStatePrefs {
   x?: number;
   y?: number;
   width: number;
   height: number;
   isMaximized?: boolean;
+  /** Mirrors the renderer theme so the window background matches before the UI loads. */
   theme?: 'light' | 'dark';
 }
 
@@ -208,62 +278,56 @@ let shouldRestoreMaximized = false;
 
 function loadWindowState(userDataDir: string): void {
   windowStatePath = path.join(userDataDir, 'window-state.json');
-  try {
-    if (!fs.existsSync(windowStatePath)) return;
-    const parsed = JSON.parse(fs.readFileSync(windowStatePath, 'utf-8')) as Partial<WindowStatePrefs>;
-    const width =
-      typeof parsed.width === 'number' && parsed.width >= 1024 ? Math.round(parsed.width) : 1480;
-    const height =
-      typeof parsed.height === 'number' && parsed.height >= 680 ? Math.round(parsed.height) : 920;
-    let x = typeof parsed.x === 'number' ? Math.round(parsed.x) : undefined;
-    let y = typeof parsed.y === 'number' ? Math.round(parsed.y) : undefined;
-
-    if (x !== undefined && y !== undefined) {
-      const displays = screen.getAllDisplays();
-      const visibleOnAnyDisplay = displays.some((d) => {
-        const b = d.workArea;
-        return x! + width > b.x + 80 && x! < b.x + b.width - 80 && y! + 60 > b.y && y! < b.y + b.height - 40;
-      });
-      if (!visibleOnAnyDisplay) {
-        x = undefined;
-        y = undefined;
-      }
-    }
-
-    const savedTheme: 'light' | 'dark' = parsed.theme === 'dark' ? 'dark' : 'light';
-    windowState = {
-      x,
-      y,
-      width,
-      height,
-      isMaximized: Boolean(parsed.isMaximized),
-      theme: savedTheme,
-    };
-    nativeTheme.themeSource = savedTheme;
-  } catch {
+  const parsed = readJsonFile<Partial<WindowStatePrefs>>(windowStatePath);
+  if (!parsed) {
     windowState = { ...DEFAULT_WINDOW_STATE };
     nativeTheme.themeSource = 'light';
+    return;
   }
+  const width =
+    typeof parsed.width === 'number' && parsed.width >= 1024 ? Math.round(parsed.width) : 1480;
+  const height =
+    typeof parsed.height === 'number' && parsed.height >= 680 ? Math.round(parsed.height) : 920;
+  let x = typeof parsed.x === 'number' ? Math.round(parsed.x) : undefined;
+  let y = typeof parsed.y === 'number' ? Math.round(parsed.y) : undefined;
+
+  if (x !== undefined && y !== undefined) {
+    const displays = screen.getAllDisplays();
+    const visibleOnAnyDisplay = displays.some((d) => {
+      const b = d.workArea;
+      return x! + width > b.x + 80 && x! < b.x + b.width - 80 && y! + 60 > b.y && y! < b.y + b.height - 40;
+    });
+    if (!visibleOnAnyDisplay) {
+      x = undefined;
+      y = undefined;
+    }
+  }
+
+  const savedTheme: 'light' | 'dark' = parsed.theme === 'dark' ? 'dark' : 'light';
+  windowState = {
+    x,
+    y,
+    width,
+    height,
+    isMaximized: Boolean(parsed.isMaximized),
+    theme: savedTheme,
+  };
+  nativeTheme.themeSource = savedTheme;
 }
 
 function flushWindowState(): void {
   if (!mainWindow || mainWindow.isDestroyed() || !windowStatePath) return;
-  try {
-    const isMaximized = mainWindow.isMaximized();
-    const bounds = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
-    windowState = {
-      ...windowState,
-      x: bounds.x,
-      y: bounds.y,
-      width: Math.max(1024, bounds.width),
-      height: Math.max(680, bounds.height),
-      isMaximized,
-    };
-    fs.mkdirSync(path.dirname(windowStatePath), { recursive: true });
-    fs.writeFileSync(windowStatePath, JSON.stringify(windowState, null, 2), 'utf-8');
-  } catch {
-    // Ignore write failures
-  }
+  const isMaximized = mainWindow.isMaximized();
+  const bounds = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  windowState = {
+    ...windowState,
+    x: bounds.x,
+    y: bounds.y,
+    width: Math.max(1024, bounds.width),
+    height: Math.max(680, bounds.height),
+    isMaximized,
+  };
+  writeJsonFileSafe(windowStatePath, windowState);
 }
 
 function scheduleSaveWindowState(): void {
@@ -284,38 +348,30 @@ let trayPrefsPath = '';
 let kisClient: KisClient | null = null;
 let binanceClient: BinanceClient | null = null;
 let candleCache: CandleCacheStore | null = null;
+let stateStore: StateStore | null = null;
 let symbolCatalog: SymbolCatalogStore | null = null;
 let yahooClient: YahooClient | null = null;
 let portableUpdater: PortableUpdater | null = null;
 
 function loadTrayPrefs(userDataDir: string): void {
   trayPrefsPath = path.join(userDataDir, 'tray-prefs.json');
-  try {
-    if (fs.existsSync(trayPrefsPath)) {
-      const parsed = JSON.parse(fs.readFileSync(trayPrefsPath, 'utf-8')) as Partial<TrayPrefs>;
-      trayPrefs = {
+  const parsed = readJsonFile<Partial<TrayPrefs>>(trayPrefsPath);
+  trayPrefs = parsed
+    ? {
         minimizeToTray: parsed.minimizeToTray !== false,
         closeToTray: parsed.closeToTray !== false,
-      };
-    }
-  } catch {
-    trayPrefs = { ...DEFAULT_TRAY_PREFS };
-  }
+      }
+    : { ...DEFAULT_TRAY_PREFS };
 }
 
 function saveTrayPrefs(next: Partial<TrayPrefs>): TrayPrefs {
   trayPrefs = {
     minimizeToTray:
-      next.minimizeToTray !== undefined ? Boolean(next.minimizeToTray) : trayPrefs.minimizeToTray,
-    closeToTray: next.closeToTray !== undefined ? Boolean(next.closeToTray) : trayPrefs.closeToTray,
+      next?.minimizeToTray !== undefined ? Boolean(next.minimizeToTray) : trayPrefs.minimizeToTray,
+    closeToTray: next?.closeToTray !== undefined ? Boolean(next.closeToTray) : trayPrefs.closeToTray,
   };
   if (trayPrefsPath) {
-    try {
-      fs.mkdirSync(path.dirname(trayPrefsPath), { recursive: true });
-      fs.writeFileSync(trayPrefsPath, JSON.stringify(trayPrefs, null, 2), 'utf-8');
-    } catch {
-      // Ignore write failures
-    }
+    writeJsonFileSafe(trayPrefsPath, trayPrefs);
   }
   refreshTrayMenu();
   return trayPrefs;
@@ -389,7 +445,7 @@ function refreshTrayMenu(): void {
       label: '화면 새로고침 (F5)',
       click: () => {
         showMainWindow();
-        reloadMainWindow();
+        void reloadMainWindow();
       },
     },
     { type: 'separator' },
@@ -464,7 +520,8 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
     },
   });
 
@@ -487,9 +544,21 @@ function createWindow() {
     setTimeout(triggerReveal, 7000);
   }
 
+  // window.open / target=_blank → system browser, http(s) only. Never open new Electron windows.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternalSafe(url);
     return { action: 'deny' };
+  });
+
+  // Block in-window navigation away from the app page (e.g. a dropped file or a link click).
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isAppUrl(url)) {
+      event.preventDefault();
+      openExternalSafe(url);
+    }
+  });
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
   });
 
   mainWindow.webContents.on('before-input-event', (event, input) => {
@@ -502,7 +571,7 @@ function createWindow() {
       !input.shift
     ) {
       event.preventDefault();
-      reloadMainWindow();
+      void reloadMainWindow();
     }
   });
 
@@ -510,18 +579,13 @@ function createWindow() {
     if (details.reason !== 'clean-exit') {
       setTimeout(() => {
         if (!isQuitting) {
-          reloadMainWindow();
+          void reloadMainWindow();
         }
       }, 400);
     }
   });
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  if (devServerUrl) {
-    mainWindow.loadURL(devServerUrl);
-  } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
-  }
+  loadRenderer(mainWindow);
 
   mainWindow.on('minimize', () => {
     if (!isQuitting && trayPrefs.minimizeToTray && tray) {
@@ -550,13 +614,78 @@ function createWindow() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// IPC input validation
+// ---------------------------------------------------------------------------
+
+const KIS_SYMBOL = /^[A-Za-z0-9.-]{1,16}$/;
+const YAHOO_SYMBOL = /^[A-Za-z0-9.^=-]{1,24}$/;
+const YMD = /^\d{8}$/;
+const HMS = /^\d{6}$/;
+const EXCD = new Set(['NAS', 'NYS', 'AMS']);
+
+function requireMatch(value: unknown, pattern: RegExp, name: string): string {
+  const str = typeof value === 'string' ? value : '';
+  if (!pattern.test(str)) throw new Error(`Invalid ${name}`);
+  return str;
+}
+
+function optionalMatch(value: unknown, pattern: RegExp, name: string): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  return requireMatch(value, pattern, name);
+}
+
+function requireExcd(value: unknown): 'NAS' | 'NYS' | 'AMS' {
+  if (typeof value !== 'string' || !EXCD.has(value)) throw new Error('Invalid exchange code');
+  return value as 'NAS' | 'NYS' | 'AMS';
+}
+
+function requireCacheKey(raw: unknown): CandleCacheKey {
+  const key = raw as Partial<CandleCacheKey> | null;
+  if (
+    !key ||
+    typeof key.source !== 'string' ||
+    typeof key.symbol !== 'string' ||
+    typeof key.timeframe !== 'string' ||
+    key.source.length > 32 ||
+    key.symbol.length > 40 ||
+    key.timeframe.length > 8
+  ) {
+    throw new Error('Invalid candle cache key');
+  }
+  return { source: key.source, symbol: key.symbol, timeframe: key.timeframe };
+}
+
+/** Rejects IPC from anything other than our own main window page. */
+function assertTrustedSender(event: IpcMainInvokeEvent): void {
+  const frameUrl = event.senderFrame?.url ?? '';
+  if (!mainWindow || event.sender !== mainWindow.webContents || !isAppUrl(frameUrl)) {
+    throw new Error('Untrusted IPC sender');
+  }
+}
+
+function handle<Args extends unknown[], R>(
+  channel: string,
+  fn: (...args: Args) => R
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedSender(event);
+    return fn(...(args as Args));
+  });
+}
+
+function requireService<T>(service: T | null, name: string): T {
+  if (!service) throw new Error(`${name} not initialized`);
+  return service;
+}
+
 function registerIpcHandlers() {
-  ipcMain.handle('window:reload', () => {
-    reloadMainWindow();
+  handle('window:reload', async () => {
+    await reloadMainWindow();
     return true;
   });
 
-  ipcMain.handle('window:set-theme', (_event, theme: 'light' | 'dark') => {
+  handle('window:set-theme', (theme: unknown) => {
     const nextTheme: 'light' | 'dark' = theme === 'dark' ? 'dark' : 'light';
     nativeTheme.themeSource = nextTheme;
     windowState.theme = nextTheme;
@@ -567,193 +696,215 @@ function registerIpcHandlers() {
     return nextTheme;
   });
 
-  ipcMain.handle('shell:open-external', (_event, rawUrl: string) => {
-    if (typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl)) {
-      return shell.openExternal(rawUrl).then(() => true);
-    }
-    return false;
+  handle('shell:open-external', (rawUrl: unknown) => {
+    return typeof rawUrl === 'string' ? openExternalSafe(rawUrl) : false;
   });
 
-  ipcMain.handle('kis:status', () => {
+  ipcMain.on('app:flush-complete', (_event, id: unknown) => {
+    if (typeof id === 'number') pendingFlushAcks.get(id)?.();
+  });
+
+  // --- Workspace state (replaces localStorage) ---
+  handle('state:get-all', () => requireService(stateStore, 'State store').getAll());
+  handle('state:set', (key: unknown, rawJson: unknown) =>
+    requireService(stateStore, 'State store').set(String(key), rawJson as string)
+  );
+
+  // --- KIS ---
+  handle('kis:status', () => {
     return kisClient?.getStatus() ?? { configured: false, isPaper: false };
   });
 
-  ipcMain.handle('kis:save-config', (_event, config: KisConfig) => {
-    if (!kisClient) throw new Error('KIS client not initialized');
-    return kisClient.saveConfig(config);
+  handle('kis:save-config', (config: KisConfig) => {
+    return requireService(kisClient, 'KIS client').saveConfig(config ?? ({} as KisConfig));
   });
 
-  ipcMain.handle(
-    'kis:daily-chart',
-    (_event, symbol: string, period: 'D' | 'W' | 'M' | 'Y', startDate?: string, endDate?: string) => {
-      if (!kisClient) throw new Error('KIS client not initialized');
-      return kisClient.getDailyChart(symbol, period, startDate, endDate);
-    }
-  );
-
-  ipcMain.handle('kis:minute-chart', (_event, symbol: string, hour: string) => {
-    if (!kisClient) throw new Error('KIS client not initialized');
-    return kisClient.getMinuteChart(symbol, hour);
+  handle('kis:daily-chart', (symbol: unknown, period: unknown, startDate?: unknown, endDate?: unknown) => {
+    const p = typeof period === 'string' && ['D', 'W', 'M', 'Y'].includes(period) ? period : 'D';
+    return requireService(kisClient, 'KIS client').getDailyChart(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      p as 'D' | 'W' | 'M' | 'Y',
+      optionalMatch(startDate, YMD, 'startDate'),
+      optionalMatch(endDate, YMD, 'endDate')
+    );
   });
 
-  ipcMain.handle(
-    'kis:daily-minute-chart',
-    (_event, symbol: string, dateYmd: string, hour: string) => {
-      if (!kisClient) throw new Error('KIS client not initialized');
-      return kisClient.getDailyMinuteChart(symbol, dateYmd, hour);
-    }
-  );
-
-  ipcMain.handle('kis:quote', (_event, symbol: string) => {
-    if (!kisClient) throw new Error('KIS client not initialized');
-    return kisClient.getQuote(symbol);
+  handle('kis:minute-chart', (symbol: unknown, hour: unknown) => {
+    return requireService(kisClient, 'KIS client').getMinuteChart(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      requireMatch(hour, HMS, 'hour')
+    );
   });
 
-  ipcMain.handle(
-    'kis:us-daily-chart',
-    (_event, symbol: string, excd: 'NAS' | 'NYS' | 'AMS', gubn: '0' | '1' | '2', bymd: string) => {
-      if (!kisClient) throw new Error('KIS client not initialized');
-      return kisClient.getUsDailyChart(symbol, excd, gubn, bymd);
-    }
-  );
-
-  ipcMain.handle(
-    'kis:us-minute-chart',
-    (_event, symbol: string, excd: 'NAS' | 'NYS' | 'AMS', nmin: string, keyb: string) => {
-      if (!kisClient) throw new Error('KIS client not initialized');
-      return kisClient.getUsMinuteChart(symbol, excd, nmin, keyb);
-    }
-  );
-
-  ipcMain.handle('kis:us-quote', (_event, symbol: string, excd: 'NAS' | 'NYS' | 'AMS') => {
-    if (!kisClient) throw new Error('KIS client not initialized');
-    return kisClient.getUsQuote(symbol, excd);
+  handle('kis:daily-minute-chart', (symbol: unknown, dateYmd: unknown, hour: unknown) => {
+    return requireService(kisClient, 'KIS client').getDailyMinuteChart(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      requireMatch(dateYmd, YMD, 'date'),
+      requireMatch(hour, HMS, 'hour')
+    );
   });
 
-  ipcMain.handle('window:toggle-fullscreen', () => {
+  handle('kis:quote', (symbol: unknown) => {
+    return requireService(kisClient, 'KIS client').getQuote(requireMatch(symbol, KIS_SYMBOL, 'symbol'));
+  });
+
+  handle('kis:us-daily-chart', (symbol: unknown, excd: unknown, gubn: unknown, bymd: unknown) => {
+    const g = typeof gubn === 'string' && ['0', '1', '2'].includes(gubn) ? gubn : '0';
+    return requireService(kisClient, 'KIS client').getUsDailyChart(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      requireExcd(excd),
+      g as '0' | '1' | '2',
+      optionalMatch(bymd, YMD, 'bymd') ?? ''
+    );
+  });
+
+  handle('kis:us-minute-chart', (symbol: unknown, excd: unknown, nmin: unknown, keyb: unknown) => {
+    return requireService(kisClient, 'KIS client').getUsMinuteChart(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      requireExcd(excd),
+      requireMatch(nmin, /^\d{1,3}$/, 'nmin'),
+      optionalMatch(keyb, /^\d{8,14}$/, 'keyb') ?? ''
+    );
+  });
+
+  handle('kis:us-quote', (symbol: unknown, excd: unknown) => {
+    return requireService(kisClient, 'KIS client').getUsQuote(
+      requireMatch(symbol, KIS_SYMBOL, 'symbol'),
+      requireExcd(excd)
+    );
+  });
+
+  // --- Window / tray / notifications ---
+  handle('window:toggle-fullscreen', () => {
     if (!mainWindow) return false;
     const next = !mainWindow.isFullScreen();
     mainWindow.setFullScreen(next);
     return next;
   });
 
-  ipcMain.handle('window:minimize-to-tray', () => {
+  handle('window:minimize-to-tray', () => {
     hideMainWindowToTray();
     return true;
   });
 
-  ipcMain.handle('tray:get-prefs', () => {
-    return trayPrefs;
+  handle('tray:get-prefs', () => trayPrefs);
+  handle('tray:save-prefs', (next: Partial<TrayPrefs>) => saveTrayPrefs(next ?? {}));
+
+  handle('notify:alert', (payload: { title?: unknown; body?: unknown }) => {
+    const title = String(payload?.title ?? '').slice(0, 200);
+    const body = String(payload?.body ?? '').slice(0, 1000);
+    return showSystemNotification(title, body);
   });
 
-  ipcMain.handle('tray:save-prefs', (_event, next: Partial<TrayPrefs>) => {
-    return saveTrayPrefs(next);
+  // --- Candle cache ---
+  handle('cache:get-candles', (key: unknown) => {
+    return candleCache ? candleCache.get(requireCacheKey(key)) : null;
   });
 
-  ipcMain.handle(
-    'notify:alert',
-    (_event, payload: { title: string; body: string }) => {
-      return showSystemNotification(payload.title, payload.body);
-    }
-  );
-
-  ipcMain.handle('cache:get-candles', (_event, key: CandleCacheKey) => {
-    return candleCache ? candleCache.get(key) : null;
+  handle('cache:upsert-candles', (key: unknown, bars: CachedCandleBar[]) => {
+    return candleCache ? candleCache.upsert(requireCacheKey(key), bars) : 0;
   });
 
-  ipcMain.handle(
-    'cache:upsert-candles',
-    (_event, key: CandleCacheKey, bars: CachedCandleBar[], isLive: boolean) => {
-      if (!candleCache) return bars;
-      return candleCache.upsert(key, bars, isLive);
-    }
-  );
+  handle('cache:replace-candles', (key: unknown, bars: CachedCandleBar[]) => {
+    return candleCache ? candleCache.replace(requireCacheKey(key), bars) : 0;
+  });
 
-  ipcMain.handle('cache:clear-candles', (_event, key?: CandleCacheKey) => {
+  handle('cache:clear-candles', (key?: unknown) => {
     if (!candleCache) return;
-    return candleCache.clear(key);
+    return candleCache.clear(key === undefined || key === null ? undefined : requireCacheKey(key));
   });
 
-  ipcMain.handle('binance:status', () => {
-    return binanceClient?.getStatus() ?? { configured: false, useTestnet: false };
-  });
-
-  ipcMain.handle('binance:save-config', (_event, config: BinanceConfig) => {
-    if (!binanceClient) throw new Error('Binance client not initialized');
-    return binanceClient.saveConfig(config);
-  });
-
-  ipcMain.handle('catalog:binance', (_event, forceRefresh = false) => {
-    if (!symbolCatalog) throw new Error('Symbol catalog not initialized');
-    const cfg = binanceClient?.getConfig();
-    return symbolCatalog.getBinanceCatalog(
-      Boolean(forceRefresh),
-      cfg?.apiKey,
-      Boolean(cfg?.useTestnet)
-    );
-  });
-
-  ipcMain.handle(
-    'yahoo:search',
-    (_event, query: string, market: 'ALL' | 'YAHOO_US' | 'YAHOO_KR' = 'ALL') => {
-      if (!yahooClient) throw new Error('Yahoo client not initialized');
-      return yahooClient.searchSymbols(query, market);
-    }
+  // --- Binance (public market data) ---
+  handle(
+    'binance:klines',
+    (symbol: unknown, interval: unknown, limit: unknown, range: { startTime?: number; endTime?: number }) =>
+      requireService(binanceClient, 'Binance client').fetchKlines(
+        String(symbol),
+        String(interval),
+        typeof limit === 'number' ? limit : 1000,
+        range ?? undefined
+      )
   );
 
-  ipcMain.handle(
+  handle('binance:tickers', (symbols: unknown) =>
+    requireService(binanceClient, 'Binance client').fetchTickers(
+      Array.isArray(symbols) ? symbols.map(String) : []
+    )
+  );
+
+  handle('catalog:binance', (forceRefresh: unknown = false) => {
+    return requireService(symbolCatalog, 'Symbol catalog').getBinanceCatalog(Boolean(forceRefresh));
+  });
+
+  // --- Yahoo ---
+  handle('yahoo:search', (query: unknown, market: unknown = 'ALL') => {
+    const m = market === 'YAHOO_US' || market === 'YAHOO_KR' ? market : 'ALL';
+    return requireService(yahooClient, 'Yahoo client').searchSymbols(String(query ?? '').slice(0, 80), m);
+  });
+
+  handle(
     'yahoo:chart',
-    (
-      _event,
-      symbol: string,
-      interval: string,
-      params: { range?: string; period1?: number; period2?: number }
-    ) => {
-      if (!yahooClient) throw new Error('Yahoo client not initialized');
-      return yahooClient.fetchChart(symbol, interval, params ?? {});
+    (symbol: unknown, interval: unknown, params: { range?: string; period1?: number; period2?: number }) => {
+      return requireService(yahooClient, 'Yahoo client').fetchChart(
+        requireMatch(symbol, YAHOO_SYMBOL, 'symbol'),
+        requireMatch(interval, /^\d{1,2}(m|h|d|wk|mo)$/, 'interval'),
+        {
+          range: optionalMatch(params?.range, /^(\d{1,4}(d|mo|y)|max|ytd)$/, 'range'),
+          period1: Number.isFinite(params?.period1) ? params.period1 : undefined,
+          period2: Number.isFinite(params?.period2) ? params.period2 : undefined,
+        }
+      );
     }
   );
 
-  ipcMain.handle('yahoo:quotes', (_event, symbols: string[]) => {
-    if (!yahooClient) throw new Error('Yahoo client not initialized');
-    return yahooClient.fetchQuotes(Array.isArray(symbols) ? symbols : []);
+  handle('yahoo:quotes', (symbols: unknown) => {
+    const list = Array.isArray(symbols)
+      ? symbols.filter((s): s is string => typeof s === 'string' && YAHOO_SYMBOL.test(s))
+      : [];
+    return requireService(yahooClient, 'Yahoo client').fetchQuotes(list);
   });
 
-  ipcMain.handle('updater:get-state', () => {
-    return portableUpdater?.getState() ?? null;
+  // --- Updater ---
+  handle('updater:get-state', () => portableUpdater?.getState() ?? null);
+  handle('updater:get-prefs', () => portableUpdater?.getPrefs() ?? { autoCheckUpdates: true });
+  handle('updater:save-prefs', (next: Partial<UpdaterPrefs>) =>
+    requireService(portableUpdater, 'Updater').savePrefs(next ?? {})
+  );
+  handle('updater:check', () => requireService(portableUpdater, 'Updater').checkForUpdates());
+  handle('updater:download', () => requireService(portableUpdater, 'Updater').downloadUpdate());
+  handle('updater:install', async () => {
+    const updater = requireService(portableUpdater, 'Updater');
+    await requireRendererAndStoreFlush();
+    return updater.installAndRestart();
   });
+}
 
-  ipcMain.handle('updater:get-prefs', () => {
-    return portableUpdater?.getPrefs() ?? { autoCheckUpdates: true };
-  });
+async function requireRendererAndStoreFlush(): Promise<void> {
+  await requireTimeout(requestRendererFlush(), 2500);
+  await requireTimeout(
+    Promise.allSettled([stateStore?.flush(), candleCache?.flush()]).then(() => undefined),
+    3000
+  );
+}
 
-  ipcMain.handle('updater:save-prefs', (_event, next: Partial<UpdaterPrefs>) => {
-    if (!portableUpdater) throw new Error('Updater not initialized');
-    return portableUpdater.savePrefs(next ?? {});
-  });
-
-  ipcMain.handle('updater:check', () => {
-    if (!portableUpdater) throw new Error('Updater not initialized');
-    return portableUpdater.checkForUpdates();
-  });
-
-  ipcMain.handle('updater:download', () => {
-    if (!portableUpdater) throw new Error('Updater not initialized');
-    return portableUpdater.downloadUpdate();
-  });
-
-  ipcMain.handle('updater:install', () => {
-    if (!portableUpdater) throw new Error('Updater not initialized');
-    return portableUpdater.installAndRestart();
-  });
+function requireTimeout(p: Promise<void>, ms: number): Promise<void> {
+  return Promise.race([p, new Promise<void>((resolve) => setTimeout(resolve, ms))]);
 }
 
 app.on('second-instance', () => {
   showMainWindow();
 });
 
-app.on('before-quit', () => {
+let finalFlushDone = false;
+app.on('before-quit', (event) => {
   isQuitting = true;
+  if (finalFlushDone) return;
+  // Persist renderer state + pending cache writes before the process exits.
+  event.preventDefault();
+  void requireRendererAndStoreFlush().finally(() => {
+    finalFlushDone = true;
+    app.quit();
+  });
 });
 
 app.whenReady().then(() => {
@@ -761,9 +912,13 @@ app.whenReady().then(() => {
   const userDataDir = app.getPath('userData');
   loadTrayPrefs(userDataDir);
   loadWindowState(userDataDir);
-  kisClient = new KisClient(userDataDir, app.getAppPath());
+  const envDirs = app.isPackaged
+    ? [process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(app.getPath('exe'))]
+    : [app.getAppPath()];
+  kisClient = new KisClient(userDataDir, envDirs);
   binanceClient = new BinanceClient(userDataDir);
   candleCache = new CandleCacheStore(userDataDir);
+  stateStore = new StateStore(userDataDir);
   symbolCatalog = new SymbolCatalogStore(userDataDir);
   yahooClient = new YahooClient();
   portableUpdater = new PortableUpdater(

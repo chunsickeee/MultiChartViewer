@@ -1,11 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ColorType,
   CrosshairMode,
   IChartApi,
   IPriceLine,
   ISeriesApi,
-  LineType,
   PriceScaleMode,
   SeriesType,
   UTCTimestamp,
@@ -31,6 +29,7 @@ import {
   ChartPaneConfig,
   ChartType,
   DataSource,
+  MarketDataMode,
   MaSettingsConfig,
   PriceAlert,
   SymbolInfo,
@@ -38,18 +37,33 @@ import {
   Timeframe,
 } from '../types/chart';
 import { DrawingObject, ToolbarControlState } from '../types/drawings';
-import { loadCandles, loadOlderCandles, subscribeRealtimeBars } from '../services/marketData';
-import { TIMEFRAME_SECONDS, mergeCandleBars, upsertCachedCandles } from '../services/candleCache';
+import {
+  loadCandles,
+  loadOlderCandles,
+  subscribeRealtimeBars,
+  supportsReplay,
+} from '../services/marketData';
+import { TIMEFRAME_SECONDS, mergeCandleBars, persistCandles } from '../services/candleCache';
+import {
+  createMainSeries,
+  getThemeChartOptions,
+  MainSeriesContext,
+  pushBarsToMainSeries,
+  pushSingleBarToMainSeries,
+} from './chart/mainSeries';
+import {
+  applyIndicatorData,
+  applyIndicatorVisibility,
+  computeIndicators,
+  computeIndicatorsIncremental,
+  IndicatorData,
+  IndicatorSeriesSet,
+} from './chart/indicatorSeries';
 import {
   AdxPoint,
   BollingerPoint,
   IchimokuData,
   MaPoint,
-  calculateADX,
-  calculateBollingerBands,
-  calculateHeikinAshiBars,
-  calculateIchimoku,
-  calculateRSI,
   calculateSMA,
   formatKstTime,
   formatPrice,
@@ -87,13 +101,22 @@ interface ChartPaneProps {
   onSelectPane: (id: string) => void;
   onOpenSymbolSearch: (id: string) => void;
   onCrosshairTimeChange: (paneId: string, time: number | null) => void;
-  onLatestPrice?: (symbol: string, lastBar: CandleBar, prevClose: number) => void;
+  onLatestPrice?: (
+    symbolInfo: SymbolInfo,
+    lastBar: CandleBar,
+    prevClose: number,
+    isLive: boolean
+  ) => void;
   onInitialBarsLoaded?: (paneId: string) => void;
   registerRangeHandler?: (
     paneId: string,
     handler: (cmd: ChartNavCommand) => void
   ) => void;
 }
+
+/** Retry interval for a full sync when the provider was unreachable (cached mode). */
+const CACHED_RETRY_MS = 60_000;
+const INDICATOR_UPDATE_THROTTLE_MS = 250;
 
 export const ChartPane: React.FC<ChartPaneProps> = ({
   pane,
@@ -174,7 +197,12 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [isLive, setIsLive] = useState(false);
+  const [dataMode, setDataMode] = useState<MarketDataMode>('live');
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const loadKeyRef = useRef<string | null>(null);
+  const indicatorTimerRef = useRef<number | null>(null);
+  const isLive = dataMode === 'live';
   const [displayBar, setDisplayBar] = useState<CandleBar | null>(null);
   const [prevClose, setPrevClose] = useState<number | null>(null);
   const [effectivePrecision, setEffectivePrecision] = useState<number>(pane.symbolInfo.precision);
@@ -247,6 +275,21 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
   const lastOlderAttemptRef = useRef(0);
   const dirtyRealtimeBarsRef = useRef<Map<number, CandleBar>>(new Map());
   const [indicatorTick, setIndicatorTick] = useState(0);
+  const mainSeriesCtx = useMemo<MainSeriesContext>(
+    () => ({
+      haBars: haBarsRef,
+      getBars: () => barsRef.current,
+      getChart: () => chartRef.current,
+    }),
+    []
+  );
+
+  useEffect(
+    () => () => {
+      if (indicatorTimerRef.current !== null) window.clearTimeout(indicatorTimerRef.current);
+    },
+    []
+  );
 
   const drawIndicatorClouds = () => {
     const canvas = cloudCanvasRef.current;
@@ -676,388 +719,12 @@ export const ChartPane: React.FC<ChartPaneProps> = ({
     }, 2000);
   };
 
-  const createMainSeries = (
-    chart: IChartApi,
-    type: ChartType,
-    precision: number
-  ): ISeriesApi<SeriesType> => {
-    const priceFormat = {
-      type: 'price' as const,
-      precision,
-      minMove: 1 / Math.pow(10, precision),
-    };
-    switch (type) {
-      case 'bars':
-        return chart.addBarSeries({
-          upColor: '#089981',
-          downColor: '#f23645',
-          openVisible: true,
-          thinBars: true,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'hollow_candles':
-        return chart.addCandlestickSeries({
-          upColor: 'transparent',
-          downColor: '#f23645',
-          borderVisible: true,
-          borderUpColor: '#089981',
-          borderDownColor: '#f23645',
-          wickUpColor: '#089981',
-          wickDownColor: '#f23645',
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'heikin_ashi':
-      case 'candles':
-        return chart.addCandlestickSeries({
-          upColor: '#089981',
-          downColor: '#f23645',
-          borderVisible: false,
-          wickUpColor: '#089981',
-          wickDownColor: '#f23645',
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'line':
-        return chart.addLineSeries({
-          color: '#2962ff',
-          lineWidth: 2,
-          lineType: LineType.Simple,
-          pointMarkersVisible: false,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'line_markers':
-        return chart.addLineSeries({
-          color: '#2962ff',
-          lineWidth: 2,
-          lineType: LineType.Simple,
-          pointMarkersVisible: true,
-          pointMarkersRadius: 3,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'step_line':
-        return chart.addLineSeries({
-          color: '#2962ff',
-          lineWidth: 2,
-          lineType: LineType.WithSteps,
-          pointMarkersVisible: false,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'area':
-        return chart.addAreaSeries({
-          lineColor: '#2962ff',
-          topColor: 'rgba(41, 98, 255, 0.28)',
-          bottomColor: 'rgba(41, 98, 255, 0.02)',
-          lineWidth: 2,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'baseline':
-        return chart.addBaselineSeries({
-          baseValue: { type: 'price', price: 0 },
-          topLineColor: '#089981',
-          topFillColor1: 'rgba(8, 153, 129, 0.28)',
-          topFillColor2: 'rgba(8, 153, 129, 0.04)',
-          bottomLineColor: '#f23645',
-          bottomFillColor1: 'rgba(242, 54, 69, 0.04)',
-          bottomFillColor2: 'rgba(242, 54, 69, 0.28)',
-          lineWidth: 2,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-        });
-      case 'columns':
-        return chart.addHistogramSeries({
-          color: '#2962ff',
-          base: 0,
-          lastValueVisible: false,
-          priceLineVisible: true,
-          priceFormat,
-          autoscaleInfoProvider: () => {
-            const bars = barsRef.current;
-            const c = chartRef.current;
-            if (!bars.length || !c) return null;
-            const range = c.timeScale().getVisibleLogicalRange();
-            const from = range ? Math.max(0, Math.floor(range.from)) : 0;
-            const to = range ? Math.min(bars.length - 1, Math.ceil(range.to)) : bars.length - 1;
-            let min = Infinity;
-            let max = -Infinity;
-            for (let i = from; i <= to; i++) {
-              const val = bars[i]?.close;
-              if (val !== undefined) {
-                if (val < min) min = val;
-                if (val > max) max = val;
-              }
-            }
-            if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
-            const pad = (max - min) * 0.05 || max * 0.01;
-            return { priceRange: { minValue: min - pad, maxValue: max } };
-          },
-        });
-    }
-  };
-
-  const pushBarsToMainSeries = (
-    series: ISeriesApi<SeriesType>,
-    type: ChartType,
-    bars: CandleBar[]
-  ) => {
-    switch (type) {
-      case 'bars':
-        (series as ISeriesApi<'Bar'>).setData(
-          bars.map((b) => ({
-            time: b.time as UTCTimestamp,
-            open: b.open,
-            high: b.high,
-            low: b.low,
-            close: b.close,
-          }))
-        );
-        return;
-      case 'hollow_candles':
-        (series as ISeriesApi<'Candlestick'>).setData(
-          bars.map((b, idx) => {
-            const prevClose = idx > 0 ? bars[idx - 1].close : b.open;
-            const dirColor = b.close >= prevClose ? '#089981' : '#f23645';
-            const isHollow = b.close >= b.open;
-            return {
-              time: b.time as UTCTimestamp,
-              open: b.open,
-              high: b.high,
-              low: b.low,
-              close: b.close,
-              color: isHollow ? 'transparent' : dirColor,
-              borderColor: dirColor,
-              wickColor: dirColor,
-            };
-          })
-        );
-        return;
-      case 'heikin_ashi': {
-        const haBars = calculateHeikinAshiBars(bars);
-        haBarsRef.current = haBars;
-        (series as ISeriesApi<'Candlestick'>).setData(
-          haBars.map((b) => ({
-            time: b.time as UTCTimestamp,
-            open: b.open,
-            high: b.high,
-            low: b.low,
-            close: b.close,
-          }))
-        );
-        return;
-      }
-      case 'candles':
-        (series as ISeriesApi<'Candlestick'>).setData(
-          bars.map((b) => ({
-            time: b.time as UTCTimestamp,
-            open: b.open,
-            high: b.high,
-            low: b.low,
-            close: b.close,
-          }))
-        );
-        return;
-      case 'line':
-      case 'line_markers':
-      case 'step_line':
-        (series as ISeriesApi<'Line'>).setData(
-          bars.map((b) => ({ time: b.time as UTCTimestamp, value: b.close }))
-        );
-        return;
-      case 'area':
-        (series as ISeriesApi<'Area'>).setData(
-          bars.map((b) => ({ time: b.time as UTCTimestamp, value: b.close }))
-        );
-        return;
-      case 'baseline': {
-        if (bars.length > 0) {
-          const sample = bars.slice(-Math.min(120, bars.length));
-          let min = Infinity;
-          let max = -Infinity;
-          for (const b of sample) {
-            if (b.close < min) min = b.close;
-            if (b.close > max) max = b.close;
-          }
-          const mid = Number.isFinite(min) && Number.isFinite(max) ? (min + max) / 2 : bars[0].close;
-          (series as ISeriesApi<'Baseline'>).applyOptions({
-            baseValue: { type: 'price', price: mid },
-          });
-        }
-        (series as ISeriesApi<'Baseline'>).setData(
-          bars.map((b) => ({ time: b.time as UTCTimestamp, value: b.close }))
-        );
-        return;
-      }
-      case 'columns':
-        (series as ISeriesApi<'Histogram'>).setData(
-          bars.map((b) => ({
-            time: b.time as UTCTimestamp,
-            value: b.close,
-            color: b.close >= b.open ? '#089981' : '#f23645',
-          }))
-        );
-        return;
-    }
-  };
-
-  const pushSingleBarToMainSeries = (
-    series: ISeriesApi<SeriesType>,
-    type: ChartType,
-    bar: CandleBar,
-    currentBars: CandleBar[]
-  ) => {
-    switch (type) {
-      case 'bars':
-        (series as ISeriesApi<'Bar'>).update({
-          time: bar.time as UTCTimestamp,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-        });
-        return;
-      case 'hollow_candles': {
-        const prevBar =
-          currentBars.length >= 2 && currentBars[currentBars.length - 1].time === bar.time
-            ? currentBars[currentBars.length - 2]
-            : currentBars[currentBars.length - 1];
-        const prevCloseVal = prevBar ? prevBar.close : bar.open;
-        const dirColor = bar.close >= prevCloseVal ? '#089981' : '#f23645';
-        const isHollow = bar.close >= bar.open;
-        (series as ISeriesApi<'Candlestick'>).update({
-          time: bar.time as UTCTimestamp,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-          color: isHollow ? 'transparent' : dirColor,
-          borderColor: dirColor,
-          wickColor: dirColor,
-        });
-        return;
-      }
-      case 'heikin_ashi': {
-        const haList = haBarsRef.current;
-        const haClose = (bar.open + bar.high + bar.low + bar.close) / 4;
-        let haOpen: number;
-        const lastHa = haList[haList.length - 1];
-        if (!lastHa) {
-          haOpen = (bar.open + bar.close) / 2;
-        } else if (lastHa.time === bar.time) {
-          const prevHa = haList[haList.length - 2];
-          haOpen = prevHa ? (prevHa.open + prevHa.close) / 2 : (bar.open + bar.close) / 2;
-        } else {
-          haOpen = (lastHa.open + lastHa.close) / 2;
-        }
-        const nextHa: CandleBar = {
-          time: bar.time,
-          open: haOpen,
-          high: Math.max(bar.high, haOpen, haClose),
-          low: Math.min(bar.low, haOpen, haClose),
-          close: haClose,
-          volume: bar.volume,
-        };
-        if (lastHa && lastHa.time === bar.time) {
-          haList[haList.length - 1] = nextHa;
-        } else {
-          haList.push(nextHa);
-        }
-        (series as ISeriesApi<'Candlestick'>).update({
-          time: nextHa.time as UTCTimestamp,
-          open: nextHa.open,
-          high: nextHa.high,
-          low: nextHa.low,
-          close: nextHa.close,
-        });
-        return;
-      }
-      case 'candles':
-        (series as ISeriesApi<'Candlestick'>).update({
-          time: bar.time as UTCTimestamp,
-          open: bar.open,
-          high: bar.high,
-          low: bar.low,
-          close: bar.close,
-        });
-        return;
-      case 'line':
-      case 'line_markers':
-      case 'step_line':
-        (series as ISeriesApi<'Line'>).update({
-          time: bar.time as UTCTimestamp,
-          value: bar.close,
-        });
-        return;
-      case 'area':
-        (series as ISeriesApi<'Area'>).update({
-          time: bar.time as UTCTimestamp,
-          value: bar.close,
-        });
-        return;
-      case 'baseline':
-        (series as ISeriesApi<'Baseline'>).update({
-          time: bar.time as UTCTimestamp,
-          value: bar.close,
-        });
-        return;
-      case 'columns':
-        (series as ISeriesApi<'Histogram'>).update({
-          time: bar.time as UTCTimestamp,
-          value: bar.close,
-          color: bar.close >= bar.open ? '#089981' : '#f23645',
-        });
-        return;
-    }
-  };
-
   const resetChartView = () => {
     if (!chartRef.current) return;
     chartRef.current.priceScale('right').applyOptions({ autoScale: true });
     chartRef.current.timeScale().fitContent();
     onResetScale(pane.id);
   };
-
-function getThemeChartOptions(theme: ThemeMode) {
-  const isDark = theme === 'dark';
-  return {
-    layout: {
-      background: { type: ColorType.Solid, color: isDark ? '#000000' : '#ffffff' },
-      textColor: isDark ? '#b2b5be' : '#131722',
-    },
-    grid: {
-      vertLines: { color: isDark ? '#1a1d26' : '#f0f3fa' },
-      horzLines: { color: isDark ? '#1a1d26' : '#f0f3fa' },
-    },
-    crosshair: {
-      vertLine: {
-        color: isDark ? '#758696' : '#9598a1',
-        labelBackgroundColor: isDark ? '#2a2e39' : '#131722',
-      },
-      horzLine: {
-        color: isDark ? '#758696' : '#9598a1',
-        labelBackgroundColor: isDark ? '#2a2e39' : '#131722',
-      },
-    },
-    rightPriceScale: {
-      borderColor: isDark ? '#2a2e39' : '#e0e3eb',
-    },
-    timeScale: {
-      borderColor: isDark ? '#2a2e39' : '#e0e3eb',
-    },
-  };
-}
 
   // 1) 차트 인스턴스 생성 및 리사이즈 관리 (테마/심볼 변경 시 차트를 파괴하지 않음)
   useEffect(() => {
@@ -1107,7 +774,7 @@ function getThemeChartOptions(theme: ThemeMode) {
 
     const initialType = chartTypeRef.current;
     mainSeriesTypeRef.current = initialType;
-    const candleSeries = createMainSeries(chart, initialType, symbolInfo.precision);
+    const candleSeries = createMainSeries(chart, initialType, symbolInfo.precision, mainSeriesCtx);
 
     const volumeSeries = chart.addHistogramSeries({
       priceFormat: { type: 'volume' },
@@ -1306,7 +973,8 @@ function getThemeChartOptions(theme: ThemeMode) {
       if (isDisposed) return;
       const activeSymbol = symbolInfoRef.current;
       const activeTf = timeframeRef.current;
-      const canLoadSource = activeSymbol.source === 'BINANCE' || isLiveRef.current;
+      // Older history is only fetched for live series (not cached/offline or demo data).
+      const canLoadSource = isLiveRef.current;
       if (
         !canLoadSource ||
         replayPhaseRef.current !== 'idle' ||
@@ -1411,7 +1079,7 @@ function getThemeChartOptions(theme: ThemeMode) {
     const ensureHistoryBackTo = async (targetSec: number, maxBatches: number) => {
       const activeSymbol = symbolInfoRef.current;
       const activeTf = timeframeRef.current;
-      if (activeSymbol.source !== 'BINANCE' && !isLiveRef.current) return;
+      if (!isLiveRef.current) return;
       if (barsRef.current.length === 0 || barsRef.current[0].time <= targetSec) return;
       if (isLoadingOlderRef.current || noMoreOlderRef.current) return;
 
@@ -1623,110 +1291,63 @@ function getThemeChartOptions(theme: ThemeMode) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectivePrecision]);
 
+  const getIndicatorSeries = (): IndicatorSeriesSet => ({
+    bb: bbSeriesRef.current,
+    ichimoku: ichimokuSeriesRef.current,
+    rsi: rsiSeriesRef.current,
+    adx: adxSeriesRef.current,
+  });
+
+  const getIndicatorData = (): IndicatorData => ({
+    bb: bbDataRef.current,
+    ichimoku: ichimokuDataRef.current,
+    rsi: rsiDataRef.current,
+    adx: adxDataRef.current,
+  });
+
+  const storeIndicatorData = (data: IndicatorData) => {
+    bbDataRef.current = data.bb;
+    ichimokuDataRef.current = data.ichimoku;
+    rsiDataRef.current = data.rsi;
+    adxDataRef.current = data.adx;
+  };
+
+  /** Full recompute + setData (symbol/timeframe/settings change, history load). */
   const syncExtraIndicatorsToChart = (bars: CandleBar[]) => {
+    if (indicatorTimerRef.current !== null) {
+      window.clearTimeout(indicatorTimerRef.current);
+      indicatorTimerRef.current = null;
+    }
     const flags = indicatorFlagsRef.current;
-
-    if (bbSeriesRef.current) {
-      bbSeriesRef.current.upper.applyOptions({ visible: flags.showBB });
-      bbSeriesRef.current.middle.applyOptions({ visible: flags.showBB });
-      bbSeriesRef.current.lower.applyOptions({ visible: flags.showBB });
-      if (flags.showBB && bars.length > 0) {
-        const bb = calculateBollingerBands(bars, 20, 2);
-        bbDataRef.current = bb;
-        bbSeriesRef.current.upper.setData(
-          bb.map((p) => ({ time: p.time as UTCTimestamp, value: p.upper }))
-        );
-        bbSeriesRef.current.middle.setData(
-          bb.map((p) => ({ time: p.time as UTCTimestamp, value: p.middle }))
-        );
-        bbSeriesRef.current.lower.setData(
-          bb.map((p) => ({ time: p.time as UTCTimestamp, value: p.lower }))
-        );
-      } else {
-        bbDataRef.current = [];
-        bbSeriesRef.current.upper.setData([]);
-        bbSeriesRef.current.middle.setData([]);
-        bbSeriesRef.current.lower.setData([]);
-      }
-    }
-
-    if (ichimokuSeriesRef.current) {
-      const ichiRef = ichimokuSeriesRef.current;
-      ichiRef.tenkan.applyOptions({ visible: flags.showIchimoku });
-      ichiRef.kijun.applyOptions({ visible: flags.showIchimoku });
-      ichiRef.spanA.applyOptions({ visible: flags.showIchimoku });
-      ichiRef.spanB.applyOptions({ visible: flags.showIchimoku });
-      ichiRef.chikou.applyOptions({ visible: flags.showIchimoku });
-
-      if (flags.showIchimoku && bars.length > 0) {
-        const stepSec = TIMEFRAME_SECONDS[timeframeRef.current] ?? 3600;
-        const ichi = calculateIchimoku(bars, stepSec);
-        ichimokuDataRef.current = ichi;
-        ichiRef.tenkan.setData(
-          ichi.tenkan.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-        ichiRef.kijun.setData(
-          ichi.kijun.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-        ichiRef.spanA.setData(
-          ichi.spanA.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-        ichiRef.spanB.setData(
-          ichi.spanB.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-        ichiRef.chikou.setData(
-          ichi.chikou.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-      } else {
-        ichimokuDataRef.current = { tenkan: [], kijun: [], spanA: [], spanB: [], chikou: [] };
-        ichiRef.tenkan.setData([]);
-        ichiRef.kijun.setData([]);
-        ichiRef.spanA.setData([]);
-        ichiRef.spanB.setData([]);
-        ichiRef.chikou.setData([]);
-      }
-    }
-
-    if (rsiSeriesRef.current) {
-      rsiSeriesRef.current.applyOptions({ visible: flags.showRSI });
-      if (flags.showRSI && bars.length > 0) {
-        const rsi = calculateRSI(bars, 14);
-        rsiDataRef.current = rsi;
-        rsiSeriesRef.current.setData(
-          rsi.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        );
-      } else {
-        rsiDataRef.current = [];
-        rsiSeriesRef.current.setData([]);
-      }
-    }
-
-    if (adxSeriesRef.current) {
-      adxSeriesRef.current.adx.applyOptions({ visible: flags.showADX });
-      adxSeriesRef.current.plusDI.applyOptions({ visible: flags.showADX });
-      adxSeriesRef.current.minusDI.applyOptions({ visible: flags.showADX });
-      if (flags.showADX && bars.length > 0) {
-        const adx = calculateADX(bars, 14);
-        adxDataRef.current = adx;
-        adxSeriesRef.current.adx.setData(
-          adx.map((p) => ({ time: p.time as UTCTimestamp, value: p.adx }))
-        );
-        adxSeriesRef.current.plusDI.setData(
-          adx.map((p) => ({ time: p.time as UTCTimestamp, value: p.plusDI }))
-        );
-        adxSeriesRef.current.minusDI.setData(
-          adx.map((p) => ({ time: p.time as UTCTimestamp, value: p.minusDI }))
-        );
-      } else {
-        adxDataRef.current = [];
-        adxSeriesRef.current.adx.setData([]);
-        adxSeriesRef.current.plusDI.setData([]);
-        adxSeriesRef.current.minusDI.setData([]);
-      }
-    }
-
+    const series = getIndicatorSeries();
+    applyIndicatorVisibility(series, flags);
+    const stepSec = TIMEFRAME_SECONDS[timeframeRef.current] ?? 3600;
+    const next = computeIndicators(bars, flags, stepSec);
+    applyIndicatorData(series, getIndicatorData(), next, 'full');
+    storeIndicatorData(next);
     setIndicatorTick((t) => t + 1);
     scheduleCloudRedraw();
+  };
+
+  /**
+   * Real-time path: recompute only the recent tail, splice it onto the full history and push
+   * just the changed points. Throttled so fast streams (Binance ticks, fast replay) stay cheap.
+   * (Previously each tick replaced every indicator series with only the last 1,500 bars,
+   * erasing indicator history further left.)
+   */
+  const scheduleIndicatorUpdate = () => {
+    if (indicatorTimerRef.current !== null) return;
+    indicatorTimerRef.current = window.setTimeout(() => {
+      indicatorTimerRef.current = null;
+      const flags = indicatorFlagsRef.current;
+      const stepSec = TIMEFRAME_SECONDS[timeframeRef.current] ?? 3600;
+      const prev = getIndicatorData();
+      const next = computeIndicatorsIncremental(barsRef.current, flags, stepSec, prev);
+      applyIndicatorData(getIndicatorSeries(), prev, next, 'diff');
+      storeIndicatorData(next);
+      setIndicatorTick((t) => t + 1);
+      scheduleCloudRedraw();
+    }, INDICATOR_UPDATE_THROTTLE_MS);
   };
 
   // 2) 지표(Volume / MA / BB / Ichimoku / RSI / ADX) 및 스타일·레이아웃 동적 반영
@@ -1799,18 +1420,18 @@ function getThemeChartOptions(theme: ThemeMode) {
     alertPriceLinesRef.current = [];
     chart.removeSeries(oldSeries);
 
-    const nextSeries = createMainSeries(chart, chartType, effectivePrecision);
+    const nextSeries = createMainSeries(chart, chartType, effectivePrecision, mainSeriesCtx);
     candleSeriesRef.current = nextSeries;
     mainSeriesTypeRef.current = chartType;
     setCandleSeriesApi(nextSeries);
-    pushBarsToMainSeries(nextSeries, chartType, barsRef.current);
+    pushBarsToMainSeries(nextSeries, chartType, barsRef.current, mainSeriesCtx);
     scheduleCloudRedraw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartType]);
 
   const syncAllSeriesToChart = (bars: CandleBar[]) => {
     if (!candleSeriesRef.current || !volumeSeriesRef.current) return;
-    pushBarsToMainSeries(candleSeriesRef.current, chartTypeRef.current, bars);
+    pushBarsToMainSeries(candleSeriesRef.current, chartTypeRef.current, bars, mainSeriesCtx);
     volumeSeriesRef.current.setData(
       bars.map((b) => ({
         time: b.time as UTCTimestamp,
@@ -1835,7 +1456,13 @@ function getThemeChartOptions(theme: ThemeMode) {
 
   const appendSingleBarToChart = (bar: CandleBar, currentBars: CandleBar[]) => {
     if (!candleSeriesRef.current || !volumeSeriesRef.current) return;
-    pushSingleBarToMainSeries(candleSeriesRef.current, chartTypeRef.current, bar, currentBars);
+    pushSingleBarToMainSeries(
+      candleSeriesRef.current,
+      chartTypeRef.current,
+      bar,
+      currentBars,
+      mainSeriesCtx
+    );
     volumeSeriesRef.current.update({
       time: bar.time as UTCTimestamp,
       value: bar.volume,
@@ -1857,15 +1484,14 @@ function getThemeChartOptions(theme: ThemeMode) {
 
     const flags = indicatorFlagsRef.current;
     if (flags.showBB || flags.showIchimoku || flags.showRSI || flags.showADX) {
-      const tail = currentBars.length > 1500 ? currentBars.slice(-1500) : currentBars;
-      syncExtraIndicatorsToChart(tail);
+      scheduleIndicatorUpdate();
     } else {
       scheduleCloudRedraw();
     }
   };
 
   const enterReplaySelect = () => {
-    if (symbolInfo.source === 'KIS') {
+    if (!supportsReplay(symbolInfo)) {
       showToast('리플레이는 바이낸스 코인과 미국주식에서만 지원됩니다.');
       return;
     }
@@ -1998,35 +1624,36 @@ function getThemeChartOptions(theme: ThemeMode) {
   useEffect(() => {
     let cancelled = false;
     let unsubscribe = () => {};
-    let liveSessionFlag = false;
+    let sessionMode: MarketDataMode = 'cached';
+    let retryTimer: number | null = null;
+    const loadKey = `${symbolInfo.source}:${symbolInfo.symbol}:${timeframe}:${reloadNonce}`;
+    // A retry (provider was unreachable) keeps the cached bars on screen instead of clearing them.
+    const isRetry = loadKeyRef.current === loadKey;
+    loadKeyRef.current = loadKey;
     noMoreOlderRef.current = false;
     isLoadingOlderRef.current = false;
     setLoadingOlder(false);
     dirtyRealtimeBarsRef.current.clear();
 
-    const flushDirtyRealtimeBars = () => {
-      if (!liveSessionFlag || dirtyRealtimeBarsRef.current.size === 0) return;
+    // Only real provider bars (live mode) are written back to the cache — never demo ticks.
+    const flushDirtyRealtimeBars = (): Promise<void> | undefined => {
+      if (sessionMode !== 'live' || dirtyRealtimeBarsRef.current.size === 0) return undefined;
       const batch = Array.from(dirtyRealtimeBarsRef.current.values());
       dirtyRealtimeBarsRef.current.clear();
-      void upsertCachedCandles(symbolInfo, timeframe, batch, true);
+      return persistCandles(symbolInfo, timeframe, batch);
     };
 
-    const flushTimer = window.setInterval(flushDirtyRealtimeBars, 15000);
-    window.addEventListener('beforeunload', flushDirtyRealtimeBars);
+    const flushTimer = window.setInterval(() => void flushDirtyRealtimeBars(), 15000);
+    // Main process asks for a flush before quit / reload / update install.
+    const unregisterFlush = window.electronAPI.app.onFlushRequest(() => flushDirtyRealtimeBars());
 
     const applySeriesBars = (
       rawBars: CandleBar[],
-      liveFlag: boolean,
+      mode: MarketDataMode,
       shouldFit: boolean
     ): CandleBar[] => {
       // lightweight-charts는 엄격한 오름차순(중복 없음) time을 요구하므로 방어적으로 정렬·중복제거
-      const dedupMap = new Map<number, CandleBar>();
-      for (const b of rawBars) {
-        if (Number.isFinite(b.time) && Number.isFinite(b.close)) {
-          dedupMap.set(b.time, b);
-        }
-      }
-      const bars = Array.from(dedupMap.values()).sort((a, b) => a.time - b.time);
+      const bars = mergeCandleBars([], rawBars);
 
       fullBarsRef.current = bars;
       barsRef.current = [...bars];
@@ -2040,7 +1667,7 @@ function getThemeChartOptions(theme: ThemeMode) {
       candleSeriesRef.current?.applyOptions({ priceFormat });
       maSeriesRefs.current.forEach((s) => s.applyOptions({ priceFormat }));
 
-      setIsLive(liveFlag);
+      setDataMode(mode);
       syncAllSeriesToChart(bars);
 
       const last = bars[bars.length - 1] ?? null;
@@ -2048,7 +1675,7 @@ function getThemeChartOptions(theme: ThemeMode) {
       setDisplayBar(last);
       setPrevClose(prev);
       if (last && prev !== null && onLatestPrice) {
-        onLatestPrice(symbolInfo.symbol, last, prev);
+        onLatestPrice(symbolInfo, last, prev, mode === 'live');
       }
 
       if (shouldFit) {
@@ -2064,71 +1691,85 @@ function getThemeChartOptions(theme: ThemeMode) {
     };
 
     const run = async () => {
-      setLoading(true);
-      setErrorMsg(null);
-      setReplayPhase('idle');
-      setReplayHoverX(null);
-      onReplayActiveChange(pane.id, false);
-      barsRef.current = [];
-      fullBarsRef.current = [];
-      setDisplayBar(null);
-      candleSeriesRef.current?.setData([]);
-      volumeSeriesRef.current?.setData([]);
-      maSeriesRefs.current.forEach((s) => s.setData([]));
+      if (!isRetry) {
+        setLoading(true);
+        setErrorMsg(null);
+        setReplayPhase('idle');
+        setReplayHoverX(null);
+        onReplayActiveChange(pane.id, false);
+        barsRef.current = [];
+        fullBarsRef.current = [];
+        setDisplayBar(null);
+        candleSeriesRef.current?.setData([]);
+        volumeSeriesRef.current?.setData([]);
+        maSeriesRefs.current.forEach((s) => s.setData([]));
+      }
 
-      let renderedFromCache = false;
+      let renderedFromCache = isRetry;
       try {
-        const { bars: rawBars, isLive: liveFlag } = await loadCandles(symbolInfo, timeframe, {
+        const { bars: rawBars, mode, error } = await loadCandles(symbolInfo, timeframe, {
           onCachedBars: (cachedBars) => {
-            if (cancelled || cachedBars.length === 0) return;
+            if (cancelled || isRetry || cachedBars.length === 0) return;
             renderedFromCache = true;
-            applySeriesBars(cachedBars, true, true);
+            applySeriesBars(cachedBars, 'cached', true);
             setLoading(false);
           },
         });
         if (cancelled) return;
 
-        liveSessionFlag = liveFlag;
-        const bars = applySeriesBars(rawBars, liveFlag, !renderedFromCache);
-        const last = bars[bars.length - 1] ?? null;
+        sessionMode = mode;
+        setDataError(error ?? null);
+        setErrorMsg(null);
+        const bars = applySeriesBars(rawBars, mode, !renderedFromCache);
+        const last = bars[bars.length - 1];
         setLoading(false);
         onInitialBarsLoaded?.(pane.id);
 
-        unsubscribe = subscribeRealtimeBars(
-          symbolInfo,
-          timeframe,
-          last ?? undefined,
-          liveFlag,
-          (incomingBar) => {
-            if (cancelled || !candleSeriesRef.current || !volumeSeriesRef.current) return;
+        if (mode === 'cached') {
+          // Provider unreachable: keep showing real cached history (no simulated fill-in)
+          // and retry the sync later.
+          retryTimer = window.setTimeout(() => setRetryNonce((n) => n + 1), CACHED_RETRY_MS);
+          return;
+        }
 
-            // 리플레이 중일 때도 전체 원본(fullBarsRef)에는 실시간 틱을 조용히 반영해둠
-            const fullBars = fullBarsRef.current;
-            const lastFull = fullBars[fullBars.length - 1];
-            if (lastFull && incomingBar.time === lastFull.time) {
-              fullBars[fullBars.length - 1] = incomingBar;
-            } else if (!lastFull || incomingBar.time > lastFull.time) {
-              fullBars.push(incomingBar);
-            } else {
-              return;
-            }
+        unsubscribe = subscribeRealtimeBars(symbolInfo, timeframe, last, mode, (incomingBar) => {
+          if (cancelled || !candleSeriesRef.current || !volumeSeriesRef.current) return;
 
-            if (liveFlag) {
-              dirtyRealtimeBarsRef.current.set(incomingBar.time, incomingBar);
-            }
-
-            if (replayPhaseRef.current !== 'idle') return;
-
-            barsRef.current = [...fullBars];
-            appendSingleBarToChart(incomingBar, barsRef.current);
-
-            setDisplayBar(incomingBar);
-            if (onLatestPrice) {
-              const basePrev = barsRef.current[barsRef.current.length - 2]?.close ?? incomingBar.open;
-              onLatestPrice(symbolInfo.symbol, incomingBar, basePrev);
-            }
+          // 리플레이 중일 때도 전체 원본(fullBarsRef)에는 실시간 틱을 조용히 반영해둠
+          const fullBars = fullBarsRef.current;
+          const lastFull = fullBars[fullBars.length - 1];
+          let appended: boolean;
+          if (lastFull && incomingBar.time === lastFull.time) {
+            fullBars[fullBars.length - 1] = incomingBar;
+            appended = false;
+          } else if (!lastFull || incomingBar.time > lastFull.time) {
+            fullBars.push(incomingBar);
+            appended = true;
+          } else {
+            return;
           }
-        );
+
+          if (mode === 'live') {
+            dirtyRealtimeBarsRef.current.set(incomingBar.time, incomingBar);
+          }
+
+          if (replayPhaseRef.current !== 'idle') return;
+
+          // Outside replay the displayed array mirrors fullBars; update it in place
+          // instead of copying up to 100k bars on every tick.
+          const shown = barsRef.current;
+          if (shown !== fullBars) {
+            if (appended) shown.push(incomingBar);
+            else shown[shown.length - 1] = incomingBar;
+          }
+          appendSingleBarToChart(incomingBar, shown);
+
+          setDisplayBar(incomingBar);
+          if (onLatestPrice) {
+            const basePrev = shown[shown.length - 2]?.close ?? incomingBar.open;
+            onLatestPrice(symbolInfo, incomingBar, basePrev, mode === 'live');
+          }
+        });
       } catch (err) {
         if (!cancelled) {
           setLoading(false);
@@ -2137,16 +1778,17 @@ function getThemeChartOptions(theme: ThemeMode) {
       }
     };
 
-    run();
+    void run();
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.clearInterval(flushTimer);
-      window.removeEventListener('beforeunload', flushDirtyRealtimeBars);
-      flushDirtyRealtimeBars();
+      unregisterFlush();
+      void flushDirtyRealtimeBars();
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbolInfo.symbol, symbolInfo.source, timeframe, reloadNonce]);
+  }, [symbolInfo.symbol, symbolInfo.source, timeframe, reloadNonce, retryNonce]);
 
   // 4) 다른 차트 패인으로부터의 십자선 동기화 수신
   useEffect(() => {
@@ -2253,6 +1895,31 @@ function getThemeChartOptions(theme: ThemeMode) {
       : timeframe;
   const priceColor = changeInfo.isUp ? 'var(--mcv-up)' : 'var(--mcv-down)';
 
+  const statusPill =
+    dataMode === 'live'
+      ? {
+          background: 'rgba(8, 153, 129, 0.12)',
+          color: 'var(--mcv-up)',
+          label: 'Open',
+          title: '실시간 시세 연결됨',
+        }
+      : dataMode === 'cached'
+      ? {
+          background: 'rgba(245, 158, 11, 0.15)',
+          color: '#d97706',
+          label: 'Offline',
+          title:
+            '시세 서버에 연결하지 못해 저장된 과거 데이터를 표시 중입니다. 실시간 갱신은 중단되었고 1분마다 자동으로 재시도합니다.' +
+            (dataError ? `\n(${dataError})` : ''),
+        }
+      : {
+          background: 'rgba(120, 123, 134, 0.16)',
+          color: '#787b86',
+          label: 'Demo',
+          title:
+            'KIS API 키 미설정 - 시뮬레이션(가짜) 데이터입니다. 알림·캐시에 사용되지 않으며, 설정에서 키를 입력하면 실데이터로 전환됩니다.',
+        };
+
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     onSelectPane(pane.id);
@@ -2342,21 +2009,11 @@ function getThemeChartOptions(theme: ThemeMode) {
 
           <span
             className="mcv-status-pill"
-            style={{
-              background: isLive ? 'rgba(8, 153, 129, 0.12)' : 'rgba(245, 158, 11, 0.15)',
-              color: isLive ? 'var(--mcv-up)' : '#d97706',
-            }}
-            title={
-              isLive
-                ? '실시간 시세 연결됨'
-                : 'KIS API 키 미설정 - 데모 데이터 표시중 (.env에 키 입력 시 실데이터 전환)'
-            }
+            style={{ background: statusPill.background, color: statusPill.color }}
+            title={statusPill.title}
           >
-            <span
-              className="mcv-status-dot"
-              style={{ background: isLive ? 'var(--mcv-up)' : '#d97706' }}
-            />
-            {isLive ? 'Open' : 'Demo'}
+            <span className="mcv-status-dot" style={{ background: statusPill.color }} />
+            {statusPill.label}
           </span>
 
           {loadingOlder && (
