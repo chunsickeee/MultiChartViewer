@@ -39,19 +39,6 @@ KIS API 키는 설정 화면 대신 실행 파일과 같은 폴더의 `.env` 파
 
 ---
 
-## 개발
-
-```bash
-npm ci
-npm run dev:electron   # Vite + Electron 개발 실행 (브라우저 단독 실행은 지원하지 않음)
-npm test               # 단위 테스트 (vitest)
-npm run dist           # Windows 포터블 패키지 빌드
-```
-
-릴리즈는 `package.json`의 `version`과 동일한 `v<버전>` 태그를 push하면 GitHub Actions가 테스트·빌드 후 `.zip`과 `.zip.sha256`을 업로드합니다. 태그와 버전이 다르면 워크플로가 실패합니다. 인앱 업데이터는 체크섬 파일(또는 GitHub 자산 digest)이 없는 릴리즈는 설치하지 않습니다.
-
----
-
 ## 면책 조항 및 라이선스 고지 (Disclaimer & Notice)
 
 - **독립 프로젝트 고지**: **MultiChartViewer**는 TradingView와 제휴, 후원, 승인 또는 공식적인 관련이 없는 개인/오픈소스 데스크톱 차트 프로젝트입니다. UI 구성은 일반적인 금융 차트 도구의 작업 흐름을 참고하여 자체 구현되었으며, 외부 서비스의 유료 기능이나 비공개 API를 우회·복제하지 않습니다.
