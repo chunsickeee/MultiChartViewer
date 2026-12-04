@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Calendar, Settings2 } from 'lucide-react';
+import { Calendar, Keyboard, Settings2 } from 'lucide-react';
 import { ScaleModeType } from '../types/chart';
 
 export type ChartRangeKey = number | 'all' | 'ytd';
@@ -15,6 +15,7 @@ interface BottomBarProps {
   onToggleLog: () => void;
   onToggleAuto: () => void;
   onToggleInvert: () => void;
+  onOpenShortcuts: () => void;
 }
 
 const RANGES: { label: string; days: ChartRangeKey }[] = [
@@ -40,6 +41,7 @@ export const BottomBar: React.FC<BottomBarProps> = ({
   onToggleLog,
   onToggleAuto,
   onToggleInvert,
+  onOpenShortcuts,
 }) => {
   const [clock, setClock] = useState('');
 
@@ -129,6 +131,15 @@ export const BottomBar: React.FC<BottomBarProps> = ({
           title="가격축 반전 (Alt + I)"
         >
           <Settings2 size={13} />
+        </button>
+        <div className="mcv-sep" />
+        <button
+          className="mcv-range-btn"
+          onClick={onOpenShortcuts}
+          title="키보드 단축키 (Ctrl + /)"
+          aria-label="키보드 단축키"
+        >
+          <Keyboard size={14} />
         </button>
       </div>
     </div>

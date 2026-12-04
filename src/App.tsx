@@ -72,6 +72,13 @@ const ALERT_LOGS_STORAGE_KEY = 'mcv_alert_logs_v1';
 const LEGACY_ALERT_LOGS_STORAGE_KEY = 'tv_alert_logs_v1';
 const WORKSPACE_STORAGE_KEY = 'mcv_workspace_state_v1';
 const LEGACY_WORKSPACE_STORAGE_KEY = 'mhd_workspace_state_v1';
+const SHORTCUTS_SEEN_STORAGE_KEY = 'mcv_shortcuts_seen_v1';
+
+/** 완전 처음 실행인지 판단 (단축키 안내를 본 적이 없고, 저장된 작업 공간도 없을 때). */
+function isFirstLaunch(): boolean {
+  if (readState(SHORTCUTS_SEEN_STORAGE_KEY)) return false;
+  return !readState(WORKSPACE_STORAGE_KEY, LEGACY_WORKSPACE_STORAGE_KEY);
+}
 
 function getStorageWithFallback(primaryKey: string, ...legacyKeys: string[]): string | null {
   return readState(primaryKey, ...legacyKeys);
@@ -445,7 +452,11 @@ export function App() {
   });
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab | null>(null);
   const [updaterState, setUpdaterState] = useState<ElectronUpdaterState | null>(null);
-  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(isFirstLaunch);
+  // 단축키 안내가 한 번이라도 표시되면 다음 실행부터는 자동으로 띄우지 않음
+  useEffect(() => {
+    if (showShortcuts) writeState(SHORTCUTS_SEEN_STORAGE_KEY, true);
+  }, [showShortcuts]);
   const [showGoToModal, setShowGoToModal] = useState(false);
   const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(
     initialWorkspace.rightPanelMode
@@ -1461,6 +1472,7 @@ export function App() {
             onToggleLog={() => toggleActivePaneScale('log')}
             onToggleAuto={toggleActivePaneAuto}
             onToggleInvert={toggleActivePaneInvert}
+            onOpenShortcuts={() => setShowShortcuts(true)}
           />
         </main>
 
