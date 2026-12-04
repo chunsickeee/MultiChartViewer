@@ -1,9 +1,8 @@
-import { app } from 'electron';
+import { app, net } from 'electron';
 import { execFile, spawn } from 'child_process';
-import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { Readable } from 'stream';
+import { writeWebStreamToFileWithSha256, sha256OfFile } from './download.cjs';
 import { readJsonFile, writeJsonFileSafe } from './jsonStore.cjs';
 import { compareVersions, normalizeVersion, parseSha256 } from './version.cjs';
 
@@ -140,15 +139,24 @@ function findExtractedAppRoot(extractDir: string, expectedExeName: string): stri
   return null;
 }
 
-async function sha256OfFile(filePath: string): Promise<string> {
-  const hash = crypto.createHash('sha256');
-  await new Promise<void>((resolve, reject) => {
-    fs.createReadStream(filePath)
-      .on('data', (chunk) => hash.update(chunk))
-      .on('error', reject)
-      .on('end', () => resolve());
-  });
-  return hash.digest('hex');
+function safeRemoveDir(dirPath: string): boolean {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function prepareStagingDir(tempBase: string): string {
+  const defaultDir = path.join(tempBase, 'MultiChartViewer-Update');
+  if (safeRemoveDir(defaultDir)) {
+    fs.mkdirSync(defaultDir, { recursive: true });
+    return defaultDir;
+  }
+  const fallbackDir = path.join(tempBase, `MultiChartViewer-Update-${Date.now()}`);
+  fs.mkdirSync(fallbackDir, { recursive: true });
+  return fallbackDir;
 }
 
 /**
@@ -511,6 +519,15 @@ export class PortableUpdater {
     throw new Error('릴리즈에 무결성 체크섬(SHA-256)이 없어 설치를 중단했습니다.');
   }
 
+  private appendDiagnosticLog(line: string): void {
+    try {
+      fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
+      fs.appendFileSync(this.logPath, `[${new Date().toISOString()}] ${line}\n`, 'utf-8');
+    } catch {
+      // ignore logging failures
+    }
+  }
+
   async downloadUpdate(): Promise<UpdaterState> {
     if (this.state.status === 'downloading') {
       return this.getState();
@@ -530,13 +547,9 @@ export class PortableUpdater {
       });
     }
 
-    const stagingDir = path.join(app.getPath('temp'), 'MultiChartViewer-Update');
-    const zipPath = path.join(stagingDir, path.basename(this.state.assetName));
-    const extractDir = path.join(stagingDir, 'extracted');
-
+    let stagingDir: string;
     try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
-      fs.mkdirSync(stagingDir, { recursive: true });
+      stagingDir = prepareStagingDir(app.getPath('temp'));
     } catch (err) {
       return this.setState({
         ...this.state,
@@ -544,6 +557,9 @@ export class PortableUpdater {
         message: `임시 폴더 준비 실패: ${err instanceof Error ? err.message : '알 수 없는 오류'}`,
       });
     }
+
+    const zipPath = path.join(stagingDir, path.basename(this.state.assetName));
+    const extractDir = path.join(stagingDir, 'extracted');
 
     const expectedTotal = this.state.assetSize ?? 0;
     this.setState({
@@ -556,75 +572,114 @@ export class PortableUpdater {
     });
 
     try {
-      const res = await fetch(this.availableAssetUrl, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': `MultiChartViewer/${app.getVersion()}`,
-        },
-      });
-      if (!res.ok || !res.body) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-
-      const contentLength = Number(res.headers.get('content-length') ?? 0) || expectedTotal;
-      const outStream = fs.createWriteStream(zipPath);
-      const nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
-      const hash = crypto.createHash('sha256');
-
-      let downloaded = 0;
-      let lastEmitAt = 0;
-
-      await new Promise<void>((resolve, reject) => {
-        nodeStream.on('data', (chunk: Buffer) => {
-          downloaded += chunk.length;
-          hash.update(chunk);
-          const now = Date.now();
-          if (now - lastEmitAt >= 120) {
-            lastEmitAt = now;
-            const percent =
-              contentLength > 0 ? Math.min(99, Math.round((downloaded / contentLength) * 100)) : undefined;
-            this.setState({
-              ...this.state,
-              status: 'downloading',
-              downloadPercent: percent,
-              downloadedBytes: downloaded,
-              totalBytes: contentLength || downloaded,
-              message:
-                percent !== undefined
-                  ? `다운로드 중... (${percent}%)`
-                  : `다운로드 중... (${(downloaded / (1024 * 1024)).toFixed(1)} MB)`,
-            });
-          }
-        });
-        nodeStream.on('error', (err) => {
-          outStream.destroy();
-          reject(err);
-        });
-        outStream.on('error', reject);
-        outStream.on('finish', resolve);
-        nodeStream.pipe(outStream);
-      });
-
-      if (downloaded === 0 || !fs.existsSync(zipPath)) {
-        throw new Error('다운로드된 파일이 비어 있습니다.');
-      }
-
-      this.setState({
-        ...this.state,
-        status: 'downloading',
-        downloadPercent: 100,
-        downloadedBytes: downloaded,
-        totalBytes: contentLength || downloaded,
-        message: '무결성(SHA-256) 검증 중...',
-      });
-
       const expected = await this.resolveExpectedSha256();
-      const actual = hash.digest('hex');
-      // Re-hash from disk to make sure what we extract is exactly what was verified.
-      const onDisk = await sha256OfFile(zipPath);
-      if (actual !== expected || onDisk !== expected) {
-        fs.rmSync(stagingDir, { recursive: true, force: true });
-        throw new Error('무결성 검증 실패: 다운로드한 파일의 SHA-256이 릴리즈와 일치하지 않습니다.');
+      const maxAttempts = 2;
+      let downloaded = 0;
+      let contentLength = expectedTotal;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (attempt > 1) {
+          try {
+            fs.rmSync(zipPath, { force: true, maxRetries: 3, retryDelay: 100 });
+          } catch {
+            // ignore
+          }
+          this.setState({
+            ...this.state,
+            status: 'downloading',
+            downloadPercent: 0,
+            downloadedBytes: 0,
+            totalBytes: expectedTotal,
+            message: `무결성 검증에 실패하여 다시 다운로드합니다... (${attempt}/${maxAttempts})`,
+          });
+        }
+
+        const res = await net.fetch(this.availableAssetUrl, {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': `MultiChartViewer/${app.getVersion()}`,
+          },
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const hasEncoding = Boolean(res.headers.get('content-encoding'));
+        const headerLength = !hasEncoding ? Number(res.headers.get('content-length') ?? 0) : 0;
+        contentLength = headerLength || expectedTotal;
+        let lastEmitAt = 0;
+
+        const streamResult = await writeWebStreamToFileWithSha256(
+          res.body,
+          zipPath,
+          (bytes) => {
+            const now = Date.now();
+            if (now - lastEmitAt >= 120) {
+              lastEmitAt = now;
+              const percent =
+                contentLength > 0 ? Math.min(99, Math.round((bytes / contentLength) * 100)) : undefined;
+              this.setState({
+                ...this.state,
+                status: 'downloading',
+                downloadPercent: percent,
+                downloadedBytes: bytes,
+                totalBytes: contentLength || bytes,
+                message:
+                  percent !== undefined
+                    ? `다운로드 중... (${percent}%)`
+                    : `다운로드 중... (${(bytes / (1024 * 1024)).toFixed(1)} MB)`,
+              });
+            }
+          }
+        );
+
+        downloaded = streamResult.bytes;
+        if (downloaded === 0 || !fs.existsSync(zipPath)) {
+          throw new Error('다운로드된 파일이 비어 있습니다.');
+        }
+
+        if (headerLength > 0 && downloaded !== headerLength) {
+          this.appendDiagnosticLog(
+            `DOWNLOAD_TRUNCATED attempt=${attempt} bytes=${downloaded} expectedBytes=${headerLength}`
+          );
+          if (attempt < maxAttempts) continue;
+          safeRemoveDir(stagingDir);
+          throw new Error(
+            `다운로드가 중간에 중단되었습니다 (${downloaded}/${headerLength} 바이트).`
+          );
+        }
+
+        this.setState({
+          ...this.state,
+          status: 'downloading',
+          downloadPercent: 100,
+          downloadedBytes: downloaded,
+          totalBytes: contentLength || downloaded,
+          message: '무결성(SHA-256) 검증 중...',
+        });
+
+        const actual = streamResult.sha256;
+        // Re-hash from disk to make sure what we extract is exactly what was verified.
+        const onDisk = await sha256OfFile(zipPath);
+        if (actual === expected && onDisk === expected) {
+          break;
+        }
+
+        this.appendDiagnosticLog(
+          `SHA256_MISMATCH attempt=${attempt} bytes=${downloaded} contentLength=${contentLength} expected=${expected} stream=${actual} disk=${onDisk}`
+        );
+
+        if (attempt < maxAttempts) continue;
+
+        safeRemoveDir(stagingDir);
+        if (actual !== onDisk) {
+          throw new Error(
+            `무결성 검증 실패: 디스크 저장 중 데이터가 손상되었습니다 (예상 ${expected.slice(0, 8)}, 스트림 ${actual.slice(0, 8)}, 파일 ${onDisk.slice(0, 8)}).`
+          );
+        }
+        throw new Error(
+          `무결성 검증 실패: 다운로드한 파일의 SHA-256이 릴리즈와 일치하지 않습니다 (예상 ${expected.slice(0, 8)}, 수신 ${onDisk.slice(0, 8)}).`
+        );
       }
 
       this.setState({
