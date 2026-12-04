@@ -1,13 +1,33 @@
 import { app } from 'electron';
 import { execFile, spawn } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
+import { readJsonFile, writeJsonFileSafe } from './jsonStore.cjs';
+import { compareVersions, normalizeVersion, parseSha256 } from './version.cjs';
+
+export { compareVersions } from './version.cjs';
 
 export const GITHUB_OWNER = 'chunsickeee';
 export const GITHUB_REPO = 'MultiChartViewer';
 export const GITHUB_RELEASES_PAGE = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
 const GITHUB_LATEST_API = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+/** Folder (inside the install dir) holding the previous version while an update is applied. */
+const BACKUP_DIR_NAME = '.mcv-update-backup';
+const PRESERVED_ENTRIES = [
+  'MultiChartViewer-Data',
+  'MHD-Data',
+  'TV-MultiChart-Data',
+  'portable-data',
+  BACKUP_DIR_NAME,
+];
 
 export type UpdaterStatusKind =
   | 'idle'
@@ -48,6 +68,7 @@ interface GitHubAssetRaw {
   name?: string;
   size?: number;
   browser_download_url?: string;
+  digest?: string | null;
 }
 
 interface GitHubReleaseRaw {
@@ -61,48 +82,18 @@ interface GitHubReleaseRaw {
   assets?: GitHubAssetRaw[];
 }
 
-function normalizeVersion(raw: string): string {
-  return raw.trim().replace(/^v/i, '');
-}
-
-interface ParsedSemver {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: string;
-}
-
-function parseSemver(raw: string): ParsedSemver | null {
-  const clean = normalizeVersion(raw);
-  const match = clean.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/);
-  if (!match) return null;
-  return {
-    major: Number(match[1] || 0),
-    minor: Number(match[2] || 0),
-    patch: Number(match[3] || 0),
-    prerelease: match[4] ?? '',
-  };
-}
-
-/**
- * Returns > 0 if `a > b`, < 0 if `a < b`, 0 if equal.
- */
-export function compareVersions(a: string, b: string): number {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) {
-    return normalizeVersion(a).localeCompare(normalizeVersion(b));
-  }
-  if (pa.major !== pb.major) return pa.major - pb.major;
-  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
-  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
-  if (!pa.prerelease && pb.prerelease) return 1;
-  if (pa.prerelease && !pb.prerelease) return -1;
-  return pa.prerelease.localeCompare(pb.prerelease);
-}
-
 function escapePsSingleQuoted(value: string): string {
   return value.replace(/'/g, "''");
+}
+
+function isAllowedDownloadUrl(raw: string | undefined): raw is string {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && ALLOWED_DOWNLOAD_HOSTS.has(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function execPowerShellExtract(zipPath: string, extractDir: string): Promise<void> {
@@ -149,11 +140,123 @@ function findExtractedAppRoot(extractDir: string, expectedExeName: string): stri
   return null;
 }
 
+async function sha256OfFile(filePath: string): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  await new Promise<void>((resolve, reject) => {
+    fs.createReadStream(filePath)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('error', reject)
+      .on('end', () => resolve());
+  });
+  return hash.digest('hex');
+}
+
+/**
+ * Builds the PowerShell script that swaps the install directory contents:
+ *  1. waits for this process to exit,
+ *  2. moves current app files into `.mcv-update-backup`,
+ *  3. copies the new version in,
+ *  4. on any failure removes the partial copy and restores the backup (rollback),
+ *  5. relaunches whichever version is now in place.
+ * The backup folder is deleted by the new version once it starts successfully.
+ */
+export function buildApplyUpdateScript(opts: {
+  pid: number;
+  sourceDir: string;
+  installDir: string;
+  exeName: string;
+  stagingDir: string;
+  logPath: string;
+}): string {
+  const q = (v: string) => `'${escapePsSingleQuoted(v)}'`;
+  const preserved = PRESERVED_ENTRIES.map(q).join(', ');
+  return [
+    '$ErrorActionPreference = "Stop"',
+    `$targetPid = ${Math.floor(opts.pid)}`,
+    `$sourceDir = ${q(opts.sourceDir)}`,
+    `$installDir = ${q(opts.installDir)}`,
+    `$exeName = ${q(opts.exeName)}`,
+    `$stagingDir = ${q(opts.stagingDir)}`,
+    `$logPath = ${q(opts.logPath)}`,
+    `$backupDir = Join-Path $installDir ${q(BACKUP_DIR_NAME)}`,
+    `$preserved = @(${preserved})`,
+    '',
+    'function Write-Log([string]$msg) {',
+    '  try { Add-Content -LiteralPath $logPath -Value ("{0:u} {1}" -f (Get-Date), $msg) -Encoding UTF8 } catch {}',
+    '}',
+    '',
+    'function Invoke-WithRetry([scriptblock]$action) {',
+    '  for ($try = 0; $try -lt 20; $try++) {',
+    '    try { & $action; return } catch { if ($try -eq 19) { throw }; Start-Sleep -Milliseconds 500 }',
+    '  }',
+    '}',
+    '',
+    '# Only touch app runtime files, never unrelated user files placed in the folder.',
+    '$newNames = @(Get-ChildItem -LiteralPath $sourceDir -Force | ForEach-Object { $_.Name })',
+    'function Test-AppEntry($item) {',
+    '  if ($preserved -contains $item.Name) { return $false }',
+    '  if ($newNames -contains $item.Name) { return $true }',
+    '  if ($item.Name -eq $exeName) { return $true }',
+    "  if ($item.PSIsContainer) { return @('locales', 'resources', 'swiftshader') -contains $item.Name }",
+    "  if (@('.dll', '.pak', '.bin', '.dat') -contains $item.Extension) { return $true }",
+    "  if ($item.Name -like 'LICENSE*' -or $item.Name -eq 'vk_swiftshader_icd.json') { return $true }",
+    '  return $false',
+    '}',
+    '',
+    'Write-Log "Update started: $sourceDir -> $installDir"',
+    'for ($i = 0; $i -lt 120; $i++) {',
+    '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
+    '  Start-Sleep -Milliseconds 250',
+    '}',
+    'Start-Sleep -Milliseconds 400',
+    '',
+    'try {',
+    '  if (Test-Path -LiteralPath $backupDir) { Remove-Item -LiteralPath $backupDir -Recurse -Force }',
+    '  New-Item -ItemType Directory -Path $backupDir -Force | Out-Null',
+    '  Get-ChildItem -LiteralPath $installDir -Force | Where-Object { Test-AppEntry $_ } | ForEach-Object {',
+    '    $item = $_',
+    '    Invoke-WithRetry { Move-Item -LiteralPath $item.FullName -Destination $backupDir -Force }',
+    '  }',
+    '  Get-ChildItem -LiteralPath $sourceDir -Force | Where-Object { $preserved -notcontains $_.Name } | ForEach-Object {',
+    '    $item = $_',
+    '    Invoke-WithRetry { Copy-Item -LiteralPath $item.FullName -Destination $installDir -Recurse -Force }',
+    '  }',
+    '  if (-not (Test-Path -LiteralPath (Join-Path $installDir $exeName))) { throw "New executable missing after copy" }',
+    '  Write-Log "UPDATE_OK"',
+    '} catch {',
+    '  Write-Log ("ERROR: " + $_.Exception.Message)',
+    '  try {',
+    '    Get-ChildItem -LiteralPath $installDir -Force | Where-Object { Test-AppEntry $_ } | ForEach-Object {',
+    '      Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue',
+    '    }',
+    '    Get-ChildItem -LiteralPath $backupDir -Force | ForEach-Object {',
+    '      $item = $_',
+    '      Invoke-WithRetry { Move-Item -LiteralPath $item.FullName -Destination $installDir -Force }',
+    '    }',
+    '    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '    Write-Log "ROLLBACK_OK"',
+    '  } catch {',
+    '    Write-Log ("ROLLBACK_FAILED: " + $_.Exception.Message + " (backup kept at " + $backupDir + ")")',
+    '  }',
+    '}',
+    '',
+    '$exePath = Join-Path $installDir $exeName',
+    'if (Test-Path -LiteralPath $exePath) {',
+    '  Start-Process -FilePath $exePath -WorkingDirectory $installDir',
+    '}',
+    'Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue',
+    '',
+  ].join('\r\n');
+}
+
 export class PortableUpdater {
   private prefsPath: string;
+  private logPath: string;
   private prefs: UpdaterPrefs = { ...DEFAULT_UPDATER_PREFS };
   private state: UpdaterState;
   private availableAssetUrl: string | null = null;
+  private expectedSha256: string | null = null;
+  private checksumAssetUrl: string | null = null;
   private extractedRootDir: string | null = null;
   private stagingBaseDir: string | null = null;
   private onStateChange: (state: UpdaterState) => void;
@@ -165,6 +268,7 @@ export class PortableUpdater {
     onRequestQuit: () => void
   ) {
     this.prefsPath = path.join(userDataDir, 'updater-prefs.json');
+    this.logPath = path.join(userDataDir, 'update.log');
     this.onStateChange = onStateChange;
     this.onRequestQuit = onRequestQuit;
     this.state = {
@@ -174,21 +278,63 @@ export class PortableUpdater {
       isPackaged: app.isPackaged,
     };
     this.loadPrefs();
+    this.finalizePreviousUpdate();
+  }
+
+  private getInstallDir(): string {
+    return process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(app.getPath('exe'));
+  }
+
+  /** Removes the previous-version backup after a successful update and reports rollbacks. */
+  private finalizePreviousUpdate(): void {
+    if (!app.isPackaged) return;
+    const backupDir = path.join(this.getInstallDir(), BACKUP_DIR_NAME);
+    let log = '';
+    try {
+      log = fs.existsSync(this.logPath) ? fs.readFileSync(this.logPath, 'utf-8') : '';
+    } catch {
+      log = '';
+    }
+    const lastResult = log
+      .split(/\r?\n/)
+      .reverse()
+      .find((line) => /UPDATE_OK|ROLLBACK_OK|ROLLBACK_FAILED/.test(line));
+
+    if (lastResult?.includes('UPDATE_OK') && fs.existsSync(backupDir)) {
+      try {
+        fs.rmSync(backupDir, { recursive: true, force: true });
+      } catch (err) {
+        console.warn('[updater] Failed to remove update backup:', err);
+      }
+    }
+
+    if (lastResult && /ROLLBACK/.test(lastResult)) {
+      this.state = {
+        ...this.state,
+        status: 'error',
+        message: lastResult.includes('ROLLBACK_OK')
+          ? '이전 업데이트 적용 중 오류가 발생하여 기존 버전으로 복구되었습니다.'
+          : `업데이트 복구에 실패했습니다. 설치 폴더의 ${BACKUP_DIR_NAME} 폴더에 이전 버전이 보관되어 있습니다.`,
+      };
+    }
+
+    if (lastResult) {
+      try {
+        fs.renameSync(this.logPath, `${this.logPath}.prev`);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private loadPrefs(): void {
-    try {
-      if (!fs.existsSync(this.prefsPath)) return;
-      const raw = JSON.parse(fs.readFileSync(this.prefsPath, 'utf8')) as Partial<UpdaterPrefs>;
-      this.prefs = {
-        autoCheckUpdates:
-          typeof raw.autoCheckUpdates === 'boolean'
-            ? raw.autoCheckUpdates
-            : DEFAULT_UPDATER_PREFS.autoCheckUpdates,
-      };
-    } catch {
-      this.prefs = { ...DEFAULT_UPDATER_PREFS };
-    }
+    const raw = readJsonFile<Partial<UpdaterPrefs>>(this.prefsPath);
+    this.prefs = {
+      autoCheckUpdates:
+        typeof raw?.autoCheckUpdates === 'boolean'
+          ? raw.autoCheckUpdates
+          : DEFAULT_UPDATER_PREFS.autoCheckUpdates,
+    };
   }
 
   getPrefs(): UpdaterPrefs {
@@ -202,11 +348,7 @@ export class PortableUpdater {
           ? next.autoCheckUpdates
           : this.prefs.autoCheckUpdates,
     };
-    try {
-      fs.writeFileSync(this.prefsPath, JSON.stringify(this.prefs, null, 2), 'utf8');
-    } catch {
-      // Ignore write failures
-    }
+    writeJsonFileSafe(this.prefsPath, this.prefs);
     return this.getPrefs();
   }
 
@@ -233,16 +375,13 @@ export class PortableUpdater {
       message: 'GitHub Releases에서 최신 버전을 확인하고 있습니다...',
     });
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-
     try {
       const res = await fetch(GITHUB_LATEST_API, {
         headers: {
           'User-Agent': `MultiChartViewer/${currentVersion}`,
           Accept: 'application/vnd.github+json',
         },
-        signal: controller.signal,
+        signal: AbortSignal.timeout(10_000),
       });
 
       if (res.status === 404) {
@@ -290,6 +429,9 @@ export class PortableUpdater {
       const zipAsset =
         assets.find((a) => typeof a.name === 'string' && /portable.*\.zip$/i.test(a.name)) ??
         assets.find((a) => typeof a.name === 'string' && /\.zip$/i.test(a.name));
+      const checksumAsset = zipAsset?.name
+        ? assets.find((a) => a.name === `${zipAsset.name}.sha256`)
+        : undefined;
 
       const hasNewer = compareVersions(latestVersion, currentVersion) > 0;
       if (!hasNewer) {
@@ -307,8 +449,16 @@ export class PortableUpdater {
         });
       }
 
-      this.availableAssetUrl = zipAsset?.browser_download_url ?? null;
+      const zipUrl = isAllowedDownloadUrl(zipAsset?.browser_download_url)
+        ? zipAsset!.browser_download_url!
+        : null;
+      this.availableAssetUrl = zipUrl;
+      this.expectedSha256 = parseSha256(zipAsset?.digest);
+      this.checksumAssetUrl = isAllowedDownloadUrl(checksumAsset?.browser_download_url)
+        ? checksumAsset!.browser_download_url!
+        : null;
       this.extractedRootDir = null;
+      const verifiable = Boolean(this.expectedSha256 || this.checksumAssetUrl);
 
       return this.setState({
         status: 'available',
@@ -318,17 +468,19 @@ export class PortableUpdater {
         releaseNotes: (release.body ?? '').trim(),
         releaseUrl: release.html_url ?? GITHUB_RELEASES_PAGE,
         publishedAt: release.published_at,
-        assetName: zipAsset?.name,
-        assetSize: zipAsset?.size,
+        assetName: zipUrl ? zipAsset?.name : undefined,
+        assetSize: zipUrl ? zipAsset?.size : undefined,
         isPackaged: app.isPackaged,
         lastCheckedAt: Date.now(),
-        message: zipAsset
-          ? `새 버전 v${latestVersion}을(를) 다운로드할 수 있습니다.`
-          : `새 버전 v${latestVersion}이(가) 출시되었습니다. (자동 설치용 .zip 파일이 없어 릴리즈 페이지를 확인해 주세요.)`,
+        message: !zipUrl
+          ? `새 버전 v${latestVersion}이(가) 출시되었습니다. (자동 설치용 .zip 파일이 없어 릴리즈 페이지를 확인해 주세요.)`
+          : !verifiable
+          ? `새 버전 v${latestVersion}이(가) 출시되었지만 무결성 체크섬이 없어 자동 설치할 수 없습니다. 릴리즈 페이지에서 직접 받아 주세요.`
+          : `새 버전 v${latestVersion}을(를) 다운로드할 수 있습니다.`,
       });
     } catch (err) {
       const msg =
-        err instanceof Error && err.name === 'AbortError'
+        err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')
           ? 'GitHub 서버 응답 시간이 초과되었습니다.'
           : err instanceof Error
           ? `업데이트 확인 실패: ${err.message}`
@@ -341,9 +493,22 @@ export class PortableUpdater {
         lastCheckedAt: Date.now(),
         message: msg,
       });
-    } finally {
-      clearTimeout(timer);
     }
+  }
+
+  private async resolveExpectedSha256(): Promise<string> {
+    if (this.expectedSha256) return this.expectedSha256;
+    if (this.checksumAssetUrl) {
+      const res = await fetch(this.checksumAssetUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': `MultiChartViewer/${app.getVersion()}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`체크섬 파일 다운로드 실패 (HTTP ${res.status})`);
+      const parsed = parseSha256(await res.text());
+      if (parsed) return parsed;
+    }
+    throw new Error('릴리즈에 무결성 체크섬(SHA-256)이 없어 설치를 중단했습니다.');
   }
 
   async downloadUpdate(): Promise<UpdaterState> {
@@ -357,9 +522,16 @@ export class PortableUpdater {
         message: '다운로드할 업데이트 패키지(.zip) URL이 없습니다.',
       });
     }
+    if (!this.expectedSha256 && !this.checksumAssetUrl) {
+      return this.setState({
+        ...this.state,
+        status: 'error',
+        message: '릴리즈에 무결성 체크섬(SHA-256)이 없어 자동 설치를 진행할 수 없습니다.',
+      });
+    }
 
     const stagingDir = path.join(app.getPath('temp'), 'MultiChartViewer-Update');
-    const zipPath = path.join(stagingDir, this.state.assetName);
+    const zipPath = path.join(stagingDir, path.basename(this.state.assetName));
     const extractDir = path.join(stagingDir, 'extracted');
 
     try {
@@ -397,6 +569,7 @@ export class PortableUpdater {
       const contentLength = Number(res.headers.get('content-length') ?? 0) || expectedTotal;
       const outStream = fs.createWriteStream(zipPath);
       const nodeStream = Readable.fromWeb(res.body as unknown as import('stream/web').ReadableStream);
+      const hash = crypto.createHash('sha256');
 
       let downloaded = 0;
       let lastEmitAt = 0;
@@ -404,6 +577,7 @@ export class PortableUpdater {
       await new Promise<void>((resolve, reject) => {
         nodeStream.on('data', (chunk: Buffer) => {
           downloaded += chunk.length;
+          hash.update(chunk);
           const now = Date.now();
           if (now - lastEmitAt >= 120) {
             lastEmitAt = now;
@@ -441,6 +615,20 @@ export class PortableUpdater {
         downloadPercent: 100,
         downloadedBytes: downloaded,
         totalBytes: contentLength || downloaded,
+        message: '무결성(SHA-256) 검증 중...',
+      });
+
+      const expected = await this.resolveExpectedSha256();
+      const actual = hash.digest('hex');
+      // Re-hash from disk to make sure what we extract is exactly what was verified.
+      const onDisk = await sha256OfFile(zipPath);
+      if (actual !== expected || onDisk !== expected) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+        throw new Error('무결성 검증 실패: 다운로드한 파일의 SHA-256이 릴리즈와 일치하지 않습니다.');
+      }
+
+      this.setState({
+        ...this.state,
         message: '압축 해제 및 설치 준비 중...',
       });
 
@@ -504,50 +692,19 @@ export class PortableUpdater {
     }
 
     const currentExePath = app.getPath('exe');
-    const exeName = path.basename(currentExePath);
-    const installDir = process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(currentExePath);
-    const targetExePath = path.join(installDir, exeName);
     const scriptPath = path.join(this.stagingBaseDir, 'apply-update.ps1');
-
-    const scriptLines = [
-      '$ErrorActionPreference = "Stop"',
-      `$targetPid = ${process.pid}`,
-      `$sourceDir = '${escapePsSingleQuoted(this.extractedRootDir)}'`,
-      `$installDir = '${escapePsSingleQuoted(installDir)}'`,
-      `$targetExe = '${escapePsSingleQuoted(targetExePath)}'`,
-      `$stagingDir = '${escapePsSingleQuoted(this.stagingBaseDir)}'`,
-      '$preserved = @("MultiChartViewer-Data", "MHD-Data", "TV-MultiChart-Data", "portable-data")',
-      '',
-      'for ($i = 0; $i -lt 120; $i++) {',
-      '  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }',
-      '  Start-Sleep -Milliseconds 250',
-      '}',
-      'Start-Sleep -Milliseconds 400',
-      '',
-      'Get-ChildItem -LiteralPath $sourceDir -Force | ForEach-Object {',
-      '  if ($preserved -contains $_.Name) { return }',
-      '  for ($try = 0; $try -lt 6; $try++) {',
-      '    try {',
-      '      Copy-Item -LiteralPath $_.FullName -Destination $installDir -Recurse -Force',
-      '      break',
-      '    } catch {',
-      '      if ($try -eq 5) { throw }',
-      '      Start-Sleep -Milliseconds 400',
-      '    }',
-      '  }',
-      '}',
-      '',
-      'if (Test-Path -LiteralPath $targetExe) {',
-      '  Start-Process -FilePath $targetExe -WorkingDirectory $installDir',
-      '}',
-      'Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue',
-      '',
-    ];
+    const script = buildApplyUpdateScript({
+      pid: process.pid,
+      sourceDir: this.extractedRootDir,
+      installDir: this.getInstallDir(),
+      exeName: path.basename(currentExePath),
+      stagingDir: this.stagingBaseDir,
+      logPath: this.logPath,
+    });
 
     try {
       const bom = Buffer.from([0xef, 0xbb, 0xbf]);
-      const body = Buffer.from(scriptLines.join('\r\n'), 'utf8');
-      fs.writeFileSync(scriptPath, Buffer.concat([bom, body]));
+      fs.writeFileSync(scriptPath, Buffer.concat([bom, Buffer.from(script, 'utf8')]));
 
       const child = spawn(
         'powershell.exe',

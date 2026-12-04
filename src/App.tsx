@@ -13,15 +13,21 @@ import {
   PriceAlert,
   SymbolInfo,
   ThemeMode,
-  TickerQuote,
   Timeframe,
   WatchlistEntry,
 } from './types/chart';
-import { fetchBinanceTickers, subscribeBinanceWatchlistTickers } from './services/binanceApi';
+import { evaluateAlerts } from './services/alerts';
 import { TIMEFRAME_SECONDS } from './services/candleCache';
-import { fetchKisQuote, fetchKisUsQuote } from './services/kisApi';
+import { groupByAdapter, quoteKey } from './services/dataSources';
+import { onPersistError, readState, writeState } from './services/persistentState';
 import { loadSymbolCatalog } from './services/symbolCatalog';
-import { fetchYahooQuotes } from './services/yahooApi';
+import {
+  getQuote,
+  publishChartPrice,
+  publishQuote,
+  publishQuotes,
+  subscribeQuoteBatches,
+} from './state/quoteStore';
 import { TopToolbar } from './components/TopToolbar';
 import { LeftDrawingToolbar } from './components/LeftDrawingToolbar';
 import { ChartGrid } from './components/ChartGrid';
@@ -68,13 +74,34 @@ const WORKSPACE_STORAGE_KEY = 'mcv_workspace_state_v1';
 const LEGACY_WORKSPACE_STORAGE_KEY = 'mhd_workspace_state_v1';
 
 function getStorageWithFallback(primaryKey: string, ...legacyKeys: string[]): string | null {
-  const current = localStorage.getItem(primaryKey);
-  if (current !== null) return current;
-  for (const key of legacyKeys) {
-    const legacy = localStorage.getItem(key);
-    if (legacy !== null) return legacy;
+  return readState(primaryKey, ...legacyKeys);
+}
+
+function readLegacyLocalStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
   }
-  return null;
+}
+
+/** Undo/redo entry: the previous drawings of a single chart key (not a snapshot of all charts). */
+interface DrawingHistoryEntry {
+  key: string;
+  before: DrawingObject[] | undefined;
+}
+
+const MAX_DRAWING_HISTORY = 50;
+
+function withDrawingKey(
+  map: Record<string, DrawingObject[]>,
+  key: string,
+  list: DrawingObject[] | undefined
+): Record<string, DrawingObject[]> {
+  const next = { ...map };
+  if (list === undefined) delete next[key];
+  else next[key] = list;
+  return next;
 }
 
 const VALID_LAYOUTS = new Set<LayoutType>(['1x1', '1x2', '2x1', '2x2', '2x3']);
@@ -179,11 +206,11 @@ function loadSavedFavoriteTimeframes(): Timeframe[] {
 
 function loadSavedWatchlist(): WatchlistEntry[] {
   try {
-    const rawPrimary = localStorage.getItem(WATCHLIST_STORAGE_KEY);
-    const rawLegacyV2 = rawPrimary ? null : localStorage.getItem(LEGACY_WATCHLIST_V2_STORAGE_KEY);
+    const rawPrimary = readState(WATCHLIST_STORAGE_KEY);
+    const rawLegacyV2 = rawPrimary ? null : readLegacyLocalStorage(LEGACY_WATCHLIST_V2_STORAGE_KEY);
     const isMigratingFromV1 = !rawPrimary && !rawLegacyV2;
     const raw =
-      rawPrimary ?? rawLegacyV2 ?? localStorage.getItem(LEGACY_WATCHLIST_V1_STORAGE_KEY);
+      rawPrimary ?? rawLegacyV2 ?? readLegacyLocalStorage(LEGACY_WATCHLIST_V1_STORAGE_KEY);
     if (!raw) {
       return PRESET_SYMBOLS.map((symbolInfo) => ({ kind: 'symbol', symbolInfo }));
     }
@@ -441,12 +468,14 @@ export function App() {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [replaySignalsByPane, setReplaySignalsByPane] = useState<Record<string, number>>({});
   const [replayActiveByPane, setReplayActiveByPane] = useState<Record<string, boolean>>({});
-  const [quotes, setQuotes] = useState<Record<string, TickerQuote>>({});
   const [drawingsByKey, setDrawingsByKey] = useState<Record<string, DrawingObject[]>>(loadSavedDrawings);
-  const [undoStack, setUndoStack] = useState<Record<string, DrawingObject[]>[]>([]);
-  const [redoStack, setRedoStack] = useState<Record<string, DrawingObject[]>[]>([]);
+  const drawingsRef = useRef(drawingsByKey);
+  const undoRef = useRef<DrawingHistoryEntry[]>([]);
+  const redoRef = useRef<DrawingHistoryEntry[]>([]);
+  const [historySizes, setHistorySizes] = useState({ undo: 0, redo: 0 });
   const [copiedDrawing, setCopiedDrawing] = useState<DrawingObject | null>(null);
-  const preDragSnapshotRef = useRef<Record<string, DrawingObject[]> | null>(null);
+  const preDragSnapshotRef = useRef<DrawingHistoryEntry | null>(null);
+  const [persistError, setPersistError] = useState<string | null>(null);
   const [selectedSticker, setSelectedSticker] = useState(initialWorkspace.selectedSticker);
   const [toolbarState, setToolbarState] = useState<ToolbarControlState>({
     activeTool: cursorModeToToolId(initialWorkspace.cursorMode),
@@ -459,7 +488,7 @@ export function App() {
   });
   const rangeHandlersRef = useRef<Record<string, (cmd: ChartNavCommand) => void>>({});
   const pendingNavByPaneRef = useRef<Record<string, ChartNavCommand>>({});
-  const lastEvaluatedPriceRef = useRef<Record<string, number>>({});
+  const lastLivePricesRef = useRef<Record<string, number>>({});
   const alertsRef = useRef(alerts);
   alertsRef.current = alerts;
   const appRef = useRef<HTMLDivElement | null>(null);
@@ -487,9 +516,9 @@ export function App() {
         lockAll: toolbarState.lockAll,
         hideAll: toolbarState.hideAll,
       };
-      localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore quota errors
+      writeState(WORKSPACE_STORAGE_KEY, payload);
+    } catch (err) {
+      console.error('[workspace] save failed:', err);
     }
   }, [
     theme,
@@ -508,128 +537,65 @@ export function App() {
     toolbarState.hideAll,
   ]);
 
+  useEffect(() => writeState(DRAWINGS_STORAGE_KEY, drawingsByKey), [drawingsByKey]);
+  useEffect(() => writeState(MA_SETTINGS_STORAGE_KEY, maSettings), [maSettings]);
+  useEffect(() => writeState(WATCHLIST_STORAGE_KEY, watchlistEntries), [watchlistEntries]);
+  useEffect(() => writeState(FAVORITE_TF_STORAGE_KEY, favoriteTimeframes), [favoriteTimeframes]);
+  useEffect(() => writeState(ALERTS_STORAGE_KEY, alerts), [alerts]);
+  useEffect(() => writeState(ALERT_LOGS_STORAGE_KEY, alertLogs.slice(0, 100)), [alertLogs]);
+
+  // Surface persistence failures instead of silently losing drawings/watchlists.
+  useEffect(() => onPersistError(setPersistError), []);
+
+  // 실시간 시세 배치 수신 시 활성 알림 조건(Crossing / Up / Down) 평가 및 시스템 알림 발송.
+  // isLive가 아닌 시세(데모·캐시)는 평가하지도, 기준가로 쓰지도 않습니다.
   useEffect(() => {
-    try {
-      localStorage.setItem(DRAWINGS_STORAGE_KEY, JSON.stringify(drawingsByKey));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [drawingsByKey]);
+    return subscribeQuoteBatches((batch) => {
+      const now = Date.now();
+      const hits = evaluateAlerts(alertsRef.current, batch, lastLivePricesRef.current, now);
+      if (hits.length === 0) return;
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(MA_SETTINGS_STORAGE_KEY, JSON.stringify(maSettings));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [maSettings]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(watchlistEntries));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [watchlistEntries]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(FAVORITE_TF_STORAGE_KEY, JSON.stringify(favoriteTimeframes));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [favoriteTimeframes]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(ALERTS_STORAGE_KEY, JSON.stringify(alerts));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [alerts]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(ALERT_LOGS_STORAGE_KEY, JSON.stringify(alertLogs.slice(0, 100)));
-    } catch {
-      // Ignore quota errors
-    }
-  }, [alertLogs]);
-
-  // 실시간 시세 수신 시 활성 알림 조건(Crossing / Up / Down) 평가 및 시스템 알림 발송
-  useEffect(() => {
-    const activeAlerts = alertsRef.current.filter((a) => a.status === 'active');
-    const now = Date.now();
-    const triggeredIds = new Set<string>();
-    const newLogs: AlertLogEntry[] = [];
-
-    for (const [sym, q] of Object.entries(quotes)) {
-      if (!q || !Number.isFinite(q.last)) continue;
-      const prev = lastEvaluatedPriceRef.current[sym];
-      lastEvaluatedPriceRef.current[sym] = q.last;
-      if (prev === undefined || prev === q.last) continue;
-
-      for (const alert of activeAlerts) {
-        if (alert.symbolInfo.symbol !== sym) continue;
-        if (alert.frequency === 'every_time' && alert.lastTriggeredAt && now - alert.lastTriggeredAt < 10_000) {
-          continue;
-        }
-
-        const target = alert.targetPrice;
-        const crossedUp = prev < target && q.last >= target;
-        const crossedDown = prev > target && q.last <= target;
-        const hit =
-          alert.condition === 'crossing_up'
-            ? crossedUp
-            : alert.condition === 'crossing_down'
-            ? crossedDown
-            : crossedUp || crossedDown;
-
-        if (!hit) continue;
-
+      const triggeredIds = new Set<string>();
+      const newLogs: AlertLogEntry[] = [];
+      for (const { alert, price } of hits) {
         triggeredIds.add(alert.id);
         const condLabel = formatAlertConditionLabel(alert.condition);
-        const targetStr = formatPrice(target, alert.symbolInfo.precision);
-        const hitStr = formatPrice(q.last, alert.symbolInfo.precision);
+        const targetStr = formatPrice(alert.targetPrice, alert.symbolInfo.precision);
+        const hitStr = formatPrice(price, alert.symbolInfo.precision);
         const title = `${alert.symbolInfo.displaySymbol} 알림 도달`;
         const body =
           alert.message ||
           `${alert.symbolInfo.displaySymbol} ${condLabel} ${targetStr} (현재가 ${hitStr})`;
-
         newLogs.push({
           id: `log-${now}-${Math.random().toString(36).slice(2, 6)}`,
           alertId: alert.id,
           symbolInfo: alert.symbolInfo,
           condition: alert.condition,
-          targetPrice: target,
-          triggeredPrice: q.last,
+          targetPrice: alert.targetPrice,
+          triggeredPrice: price,
           triggeredAt: now,
           message: alert.message,
         });
-
-        if (window.electronAPI?.notifications?.sendAlert) {
-          void window.electronAPI.notifications.sendAlert({ title, body });
-        } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          new Notification(title, { body });
-        }
+        void window.electronAPI.notifications.sendAlert({ title, body });
       }
-    }
 
-    if (triggeredIds.size > 0) {
-      setAlerts((prev) =>
-        prev.map((a) => {
-          if (!triggeredIds.has(a.id)) return a;
-          return {
-            ...a,
-            status: a.frequency === 'once' ? 'triggered' : 'active',
-            lastTriggeredAt: now,
-          };
-        })
-      );
+      const applyTrigger = (list: PriceAlert[]): PriceAlert[] =>
+        list.map((a) =>
+          triggeredIds.has(a.id)
+            ? {
+                ...a,
+                status: a.frequency === 'once' ? 'triggered' : 'active',
+                lastTriggeredAt: now,
+              }
+            : a
+        );
+      // Update the ref immediately so a following batch can't re-fire a "once" alert before re-render.
+      alertsRef.current = applyTrigger(alertsRef.current);
+      setAlerts(applyTrigger);
       setAlertLogs((prev) => [...newLogs, ...prev].slice(0, 100));
       setUnreadAlertCount((c) => c + newLogs.length);
-    }
-  }, [quotes]);
+    });
+  }, []);
 
   const refreshSymbolCatalog = useCallback(async (forceRefresh = false) => {
     setCatalogMeta((prev) => ({ ...prev, loading: true }));
@@ -651,54 +617,69 @@ export function App() {
     refreshSymbolCatalog(false);
   }, [refreshSymbolCatalog, reloadNonce]);
 
+  // Drawing history keeps per-chart diffs in refs (no side effects inside state updaters,
+  // which React StrictMode would run twice) instead of snapshots of every chart's drawings.
+  const syncHistorySizes = useCallback(() => {
+    setHistorySizes({ undo: undoRef.current.length, redo: redoRef.current.length });
+  }, []);
+
+  const commitDrawings = useCallback((next: Record<string, DrawingObject[]>) => {
+    drawingsRef.current = next;
+    setDrawingsByKey(next);
+  }, []);
+
+  const pushUndo = useCallback(
+    (entry: DrawingHistoryEntry) => {
+      undoRef.current = [...undoRef.current.slice(-(MAX_DRAWING_HISTORY - 1)), entry];
+      redoRef.current = [];
+      syncHistorySizes();
+    },
+    [syncHistorySizes]
+  );
+
   const handleChangeDrawings = useCallback(
     (key: string, next: DrawingObject[], recordHistory = true) => {
-      setDrawingsByKey((prev) => {
-        if (recordHistory) {
-          setUndoStack((u) => [...u.slice(-49), prev]);
-          setRedoStack([]);
-          preDragSnapshotRef.current = null;
-        } else if (!preDragSnapshotRef.current) {
-          preDragSnapshotRef.current = prev;
-        }
-        return { ...prev, [key]: next };
-      });
+      const prev = drawingsRef.current;
+      if (recordHistory) {
+        preDragSnapshotRef.current = null;
+        pushUndo({ key, before: prev[key] });
+      } else if (!preDragSnapshotRef.current) {
+        preDragSnapshotRef.current = { key, before: prev[key] };
+      }
+      commitDrawings(withDrawingKey(prev, key, next));
     },
-    []
+    [commitDrawings, pushUndo]
   );
 
   const handleCommitHistory = useCallback(() => {
-    if (preDragSnapshotRef.current) {
-      const snap = preDragSnapshotRef.current;
-      preDragSnapshotRef.current = null;
-      setUndoStack((u) => [...u.slice(-49), snap]);
-      setRedoStack([]);
-    }
-  }, []);
+    const snap = preDragSnapshotRef.current;
+    if (!snap) return;
+    preDragSnapshotRef.current = null;
+    pushUndo(snap);
+  }, [pushUndo]);
 
   const handleUndo = useCallback(() => {
-    setUndoStack((u) => {
-      if (u.length === 0) return u;
-      const last = u[u.length - 1];
-      setDrawingsByKey((cur) => {
-        setRedoStack((r) => [...r, cur]);
-        return last;
-      });
-      return u.slice(0, -1);
-    });
-  }, []);
+    const entry = undoRef.current[undoRef.current.length - 1];
+    if (!entry) return;
+    undoRef.current = undoRef.current.slice(0, -1);
+    const cur = drawingsRef.current;
+    redoRef.current = [...redoRef.current, { key: entry.key, before: cur[entry.key] }];
+    commitDrawings(withDrawingKey(cur, entry.key, entry.before));
+    syncHistorySizes();
+  }, [commitDrawings, syncHistorySizes]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((r) => {
-      if (r.length === 0) return r;
-      const next = r[r.length - 1];
-      setDrawingsByKey((cur) => {
-        setUndoStack((u) => [...u.slice(-49), cur]);
-        return next;
-      });
-      return r.slice(0, -1);
-    });
-  }, []);
+    const entry = redoRef.current[redoRef.current.length - 1];
+    if (!entry) return;
+    redoRef.current = redoRef.current.slice(0, -1);
+    const cur = drawingsRef.current;
+    undoRef.current = [
+      ...undoRef.current.slice(-(MAX_DRAWING_HISTORY - 1)),
+      { key: entry.key, before: cur[entry.key] },
+    ];
+    commitDrawings(withDrawingKey(cur, entry.key, entry.before));
+    syncHistorySizes();
+  }, [commitDrawings, syncHistorySizes]);
 
   const toggleActivePaneScale = useCallback(
     (mode: 'log' | 'percent') => {
@@ -851,104 +832,53 @@ export function App() {
     toggleActivePaneInvert,
   ]);
 
-  const activeBinanceAlertSymbols = useMemo(
-    () =>
-      alerts
-        .filter((a) => a.status === 'active' && a.symbolInfo.source === 'BINANCE')
-        .map((a) => a.symbolInfo.symbol),
-    [alerts]
+  // Symbols that need quotes: watchlist + every active alert (any provider).
+  const quoteSymbols = useMemo(() => {
+    const out: SymbolInfo[] = [...watchlistSymbols];
+    for (const a of alerts) {
+      if (a.status === 'active') out.push(a.symbolInfo);
+    }
+    return out;
+  }, [watchlistSymbols, alerts]);
+
+  const quoteSymbolsSignature = useMemo(
+    () => Array.from(new Set(quoteSymbols.map(quoteKey))).sort().join('|'),
+    [quoteSymbols]
   );
+  const quoteSymbolsRef = useRef(quoteSymbols);
+  quoteSymbolsRef.current = quoteSymbols;
 
-  const activeYahooAlertSymbols = useMemo(
-    () =>
-      alerts
-        .filter(
-          (a) =>
-            a.status === 'active' &&
-            (a.symbolInfo.source === 'YAHOO_US' || a.symbolInfo.source === 'YAHOO_KR')
-        )
-        .map((a) => a.symbolInfo),
-    [alerts]
-  );
-
-  const watchlistSymbolSignature = useMemo(() => {
-    const base = watchlistSymbols.map((s) => `${s.source}:${s.symbol}`);
-    const alertPart = [
-      ...activeBinanceAlertSymbols.map((sym) => `ALERT:${sym}`),
-      ...activeYahooAlertSymbols.map((s) => `ALERT_Y:${s.symbol}`),
-    ];
-    return [...base, ...alertPart].sort().join('|');
-  }, [watchlistSymbols, activeBinanceAlertSymbols, activeYahooAlertSymbols]);
-
-  // Watchlist 시세 초기 로드 + 바이낸스 전 종목 & 활성 알림 Combined WebSocket + Yahoo/KIS 주기 갱신
+  // 관심종목 + 활성 알림 종목 시세: 소스별 어댑터로 주기 스냅샷(8초) + 푸시 스트림(지원 시) 구독.
+  // 시세는 React state가 아닌 quoteStore로 발행되어 App 전체 리렌더를 일으키지 않습니다.
   useEffect(() => {
     let cancelled = false;
-    const binanceSymbols = Array.from(
-      new Set([
-        ...watchlistSymbols.filter((s) => s.source === 'BINANCE').map((s) => s.symbol),
-        ...activeBinanceAlertSymbols,
-      ])
-    );
-    const yahooSymbolMap = new Map<string, SymbolInfo>();
-    for (const s of [...watchlistSymbols, ...activeYahooAlertSymbols]) {
-      if (s.source === 'YAHOO_US' || s.source === 'YAHOO_KR') {
-        yahooSymbolMap.set(s.symbol, s);
-      }
-    }
-    const yahooSymbols = Array.from(yahooSymbolMap.values());
-    const kisSymbols = watchlistSymbols
-      .filter((s) => s.source === 'KIS')
-      .map((s) => s.symbol);
-    const kisUsSymbols = watchlistSymbols.filter((s) => s.source === 'KIS_US');
+    const groups = Array.from(groupByAdapter(quoteSymbolsRef.current));
 
     const refreshQuotes = async () => {
-      try {
-        const [binanceRes, yahooRes, kisList, kisUsList] = await Promise.all([
-          fetchBinanceTickers(binanceSymbols).catch(() => ({})),
-          fetchYahooQuotes(yahooSymbols).catch(() => ({})),
-          Promise.all(kisSymbols.map((sym) => fetchKisQuote(sym))),
-          Promise.all(kisUsSymbols.map((s) => fetchKisUsQuote(s.symbol, s.exchangeCode ?? 'NAS'))),
-        ]);
-
-        if (cancelled) return;
-        const next: Record<string, TickerQuote> = { ...binanceRes, ...yahooRes };
-        for (const kq of [...kisList, ...kisUsList]) {
-          next[kq.symbol] = kq;
-        }
-        setQuotes((prev) => ({ ...prev, ...next }));
-      } catch {
-        // Ignore transient ticker poll errors
+      const results = await Promise.allSettled(
+        groups.map(([adapter, symbols]) => adapter.fetchQuotes(symbols))
+      );
+      if (cancelled) return;
+      for (const r of results) {
+        if (r.status === 'fulfilled') publishQuotes(r.value);
       }
     };
 
-    refreshQuotes();
-    const timer = setInterval(refreshQuotes, 8000);
-
-    // 바이낸스 Watchlist 전 종목 실시간 WebSocket 구독 (단일 Combined Stream으로 1,024종목까지 동시 수신)
-    const pendingTicks = new Map<string, TickerQuote>();
-    const unsubWs = subscribeBinanceWatchlistTickers(binanceSymbols, (q) => {
-      if (!cancelled) {
-        pendingTicks.set(q.symbol, q);
-      }
-    });
-    const flushWsTimer = setInterval(() => {
-      if (cancelled || pendingTicks.size === 0) return;
-      const batch: Record<string, TickerQuote> = {};
-      for (const [sym, q] of pendingTicks.entries()) {
-        batch[sym] = q;
-      }
-      pendingTicks.clear();
-      setQuotes((prev) => ({ ...prev, ...batch }));
-    }, 150);
+    void refreshQuotes();
+    const timer = setInterval(() => void refreshQuotes(), 8000);
+    const unsubscribers = groups.map(
+      ([adapter, symbols]) =>
+        adapter.subscribeQuotes?.(symbols, (key, q) => {
+          if (!cancelled) publishQuote(key, q);
+        }) ?? (() => {})
+    );
 
     return () => {
       cancelled = true;
       clearInterval(timer);
-      clearInterval(flushWsTimer);
-      unsubWs();
+      unsubscribers.forEach((unsub) => unsub());
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reloadNonce, watchlistSymbolSignature]);
+  }, [reloadNonce, quoteSymbolsSignature]);
 
   const activePane = useMemo(
     () => panes.find((p) => p.id === activePaneId) ?? panes[0],
@@ -961,14 +891,14 @@ export function App() {
       const fallbackPrice =
         price !== undefined && price > 0
           ? price
-          : quotes[targetSym.symbol]?.last ?? 0;
+          : getQuote(quoteKey(targetSym))?.last ?? 0;
       setAlertModal({
         initialSymbol: targetSym,
         initialPrice: fallbackPrice,
         editingAlert: null,
       });
     },
-    [activePane.symbolInfo, quotes]
+    [activePane.symbolInfo]
   );
 
   const handleSaveAlert = useCallback(
@@ -1225,28 +1155,15 @@ export function App() {
   }, []);
 
   const handleLatestPrice = useCallback(
-    (symbol: string, lastBar: CandleBar, prevClose: number) => {
-      setQuotes((prev) => {
-        const existing = prev[symbol];
-        const change = existing ? existing.change : lastBar.close - prevClose;
-        const changePercent = existing
-          ? existing.changePercent
-          : prevClose
-          ? ((lastBar.close - prevClose) / prevClose) * 100
-          : 0;
-
-        return {
-          ...prev,
-          [symbol]: {
-            symbol,
-            last: lastBar.close,
-            change,
-            changePercent,
-            volume: existing?.volume ?? lastBar.volume,
-            isLive: existing?.isLive ?? true,
-          },
-        };
-      });
+    (symbolInfo: SymbolInfo, lastBar: CandleBar, prevClose: number, isLive: boolean) => {
+      publishChartPrice(
+        quoteKey(symbolInfo),
+        symbolInfo.symbol,
+        lastBar.close,
+        lastBar.volume,
+        prevClose,
+        isLive
+      );
     },
     []
   );
@@ -1344,6 +1261,37 @@ export function App() {
 
   return (
     <div ref={appRef} className="mcv-app">
+      {persistError && (
+        <div
+          role="alert"
+          style={{
+            position: 'fixed',
+            top: 8,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 10000,
+            background: '#f23645',
+            color: '#fff',
+            padding: '8px 14px',
+            borderRadius: 6,
+            fontSize: 13,
+            boxShadow: '0 4px 14px rgba(0,0,0,0.25)',
+            display: 'flex',
+            gap: 12,
+            alignItems: 'center',
+          }}
+        >
+          <span>{persistError}</span>
+          <button
+            type="button"
+            onClick={() => setPersistError(null)}
+            style={{ background: 'transparent', border: 0, color: '#fff', cursor: 'pointer' }}
+            aria-label="닫기"
+          >
+            ✕
+          </button>
+        </div>
+      )}
       <TopToolbar
         activePane={activePane}
         favoriteTimeframes={favoriteTimeframes}
@@ -1353,8 +1301,8 @@ export function App() {
         syncTimeframe={syncTimeframe}
         showIndicatorMenu={showIndicatorMenu}
         isReplayActive={Boolean(replayActiveByPane[activePaneId])}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
+        canUndo={historySizes.undo > 0}
+        canRedo={historySizes.redo > 0}
         onOpenSymbolSearch={() => setSearchModal({ mode: 'pane', paneId: activePaneId })}
         onChangeTimeframe={handleChangeTimeframe}
         onToggleFavoriteTimeframe={handleToggleFavoriteTimeframe}
@@ -1518,7 +1466,6 @@ export function App() {
 
         <WatchlistPanel
           entries={watchlistEntries}
-          quotes={quotes}
           activeSymbol={activePane.symbolInfo}
           alerts={alerts}
           alertLogs={alertLogs}

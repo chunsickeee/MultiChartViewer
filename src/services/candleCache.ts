@@ -16,63 +16,74 @@ export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
   '1M': 2592000,
 };
 
-export function mergeCandleBars(
-  existing: CandleBar[],
-  incoming: CandleBar[]
-): CandleBar[] {
+function isValidBar(b: CandleBar): boolean {
+  return (
+    Number.isFinite(b.time) &&
+    Number.isFinite(b.open) &&
+    Number.isFinite(b.high) &&
+    Number.isFinite(b.low) &&
+    Number.isFinite(b.close) &&
+    Number.isFinite(b.volume)
+  );
+}
+
+/** Merges two bar lists by `time` (incoming wins), sorted ascending, dropping invalid bars. */
+export function mergeCandleBars(existing: CandleBar[], incoming: CandleBar[]): CandleBar[] {
   const map = new Map<number, CandleBar>();
   for (const b of existing) {
-    if (Number.isFinite(b.time) && Number.isFinite(b.close)) {
-      map.set(b.time, b);
-    }
+    if (isValidBar(b)) map.set(b.time, b);
   }
   for (const b of incoming) {
-    if (Number.isFinite(b.time) && Number.isFinite(b.close)) {
-      map.set(b.time, b);
-    }
+    if (isValidBar(b)) map.set(b.time, b);
   }
   return Array.from(map.values()).sort((a, b) => a.time - b.time);
+}
+
+function cacheKey(symbolInfo: SymbolInfo, timeframe: Timeframe) {
+  return { source: symbolInfo.source, symbol: symbolInfo.symbol, timeframe };
 }
 
 export async function readCachedCandles(
   symbolInfo: SymbolInfo,
   timeframe: Timeframe
 ): Promise<CandleBar[]> {
-  if (!window.electronAPI?.candleCache) return [];
   try {
-    const entry = await window.electronAPI.candleCache.get({
-      source: symbolInfo.source,
-      symbol: symbolInfo.symbol,
-      timeframe,
-    });
+    const entry = await window.electronAPI.candleCache.get(cacheKey(symbolInfo, timeframe));
     return entry?.bars ?? [];
-  } catch {
+  } catch (err) {
+    console.warn('[candleCache] read failed:', err);
     return [];
   }
 }
 
-export async function upsertCachedCandles(
+/**
+ * Persists real (non-demo) bars. Only the touched cache chunks are rewritten on disk,
+ * and no data is sent back — callers merge locally with `mergeCandleBars`.
+ */
+export async function persistCandles(
   symbolInfo: SymbolInfo,
   timeframe: Timeframe,
-  bars: CandleBar[],
-  isLive: boolean
-): Promise<CandleBar[]> {
+  bars: CandleBar[]
+): Promise<void> {
   const clean = mergeCandleBars([], bars);
-  if (!isLive || clean.length === 0 || !window.electronAPI?.candleCache) {
-    return clean;
-  }
+  if (clean.length === 0) return;
   try {
-    return await window.electronAPI.candleCache.upsert(
-      {
-        source: symbolInfo.source,
-        symbol: symbolInfo.symbol,
-        timeframe,
-      },
-      clean,
-      true
-    );
-  } catch {
-    return clean;
+    await window.electronAPI.candleCache.upsert(cacheKey(symbolInfo, timeframe), clean);
+  } catch (err) {
+    console.warn('[candleCache] write failed:', err);
+  }
+}
+
+/** Replaces the whole cached series (used when the cache must be reset or repaired). */
+export async function replaceCachedCandles(
+  symbolInfo: SymbolInfo,
+  timeframe: Timeframe,
+  bars: CandleBar[]
+): Promise<void> {
+  try {
+    await window.electronAPI.candleCache.replace(cacheKey(symbolInfo, timeframe), bars);
+  } catch (err) {
+    console.warn('[candleCache] replace failed:', err);
   }
 }
 
@@ -80,18 +91,11 @@ export async function clearCachedCandles(
   symbolInfo?: SymbolInfo,
   timeframe?: Timeframe
 ): Promise<void> {
-  if (!window.electronAPI?.candleCache) return;
   try {
     await window.electronAPI.candleCache.clear(
-      symbolInfo && timeframe
-        ? {
-            source: symbolInfo.source,
-            symbol: symbolInfo.symbol,
-            timeframe,
-          }
-        : undefined
+      symbolInfo && timeframe ? cacheKey(symbolInfo, timeframe) : undefined
     );
-  } catch {
-    // Ignore cache cleanup errors
+  } catch (err) {
+    console.warn('[candleCache] clear failed:', err);
   }
 }

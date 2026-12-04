@@ -3,24 +3,16 @@ import { CandleBar, SymbolInfo, TickerQuote, Timeframe } from './chart';
 export interface ElectronKisStatus {
   configured: boolean;
   isPaper: boolean;
+  /** Stored keys could not be decrypted on this PC/user account and must be re-entered. */
+  needsReentry?: boolean;
+  /** OS-level encryption was unavailable, so keys are stored in plaintext. */
+  insecureStorage?: boolean;
 }
 
 export interface ElectronKisConfigInput {
   appKey: string;
   appSecret: string;
   isPaper: boolean;
-}
-
-export interface ElectronBinanceStatus {
-  configured: boolean;
-  useTestnet: boolean;
-  apiKeyPreview?: string;
-}
-
-export interface ElectronBinanceConfigInput {
-  apiKey: string;
-  apiSecret: string;
-  useTestnet?: boolean;
 }
 
 export interface ElectronBinanceCatalogResponse {
@@ -40,7 +32,6 @@ export interface ElectronCandleCacheEntry {
   source: string;
   symbol: string;
   timeframe: string;
-  isLive: boolean;
   updatedAt: number;
   bars: CandleBar[];
 }
@@ -98,6 +89,13 @@ export interface ElectronYahooChartResponse {
 export interface ElectronAPI {
   isElectron: boolean;
   platform: string;
+  app: {
+    onFlushRequest: (handler: () => Promise<void> | void) => () => void;
+  };
+  state: {
+    getAll: () => Promise<Record<string, string>>;
+    set: (key: string, rawJson: string) => Promise<void>;
+  };
   kis: {
     getStatus: () => Promise<ElectronKisStatus>;
     saveConfig: (config: ElectronKisConfigInput) => Promise<ElectronKisStatus>;
@@ -108,7 +106,7 @@ export interface ElectronAPI {
       endDate?: string
     ) => Promise<unknown>;
     getMinuteChart: (symbol: string, hour: string) => Promise<unknown>;
-    getDailyMinuteChart?: (symbol: string, dateYmd: string, hour: string) => Promise<unknown>;
+    getDailyMinuteChart: (symbol: string, dateYmd: string, hour: string) => Promise<unknown>;
     getQuote: (symbol: string) => Promise<unknown>;
     getUsDailyChart: (
       symbol: string,
@@ -124,23 +122,25 @@ export interface ElectronAPI {
     ) => Promise<unknown>;
     getUsQuote: (symbol: string, excd: 'NAS' | 'NYS' | 'AMS') => Promise<unknown>;
   };
-  candleCache?: {
+  candleCache: {
     get: (key: ElectronCandleCacheKey) => Promise<ElectronCandleCacheEntry | null>;
-    upsert: (
-      key: ElectronCandleCacheKey,
-      bars: CandleBar[],
-      isLive: boolean
-    ) => Promise<CandleBar[]>;
+    upsert: (key: ElectronCandleCacheKey, bars: CandleBar[]) => Promise<number>;
+    replace: (key: ElectronCandleCacheKey, bars: CandleBar[]) => Promise<number>;
     clear: (key?: ElectronCandleCacheKey) => Promise<void>;
   };
-  binance?: {
-    getStatus: () => Promise<ElectronBinanceStatus>;
-    saveConfig: (config: ElectronBinanceConfigInput) => Promise<ElectronBinanceStatus>;
+  binance: {
+    getKlines: (
+      symbol: string,
+      interval: string,
+      limit: number,
+      range?: { startTime?: number; endTime?: number }
+    ) => Promise<CandleBar[]>;
+    getTickers: (symbols: string[]) => Promise<Record<string, TickerQuote>>;
   };
-  symbolCatalog?: {
+  symbolCatalog: {
     getBinance: (forceRefresh?: boolean) => Promise<ElectronBinanceCatalogResponse>;
   };
-  yahoo?: {
+  yahoo: {
     searchSymbols: (
       query: string,
       market?: 'ALL' | 'YAHOO_US' | 'YAHOO_KR'
@@ -153,18 +153,18 @@ export interface ElectronAPI {
     getQuotes: (symbols: string[]) => Promise<Record<string, TickerQuote>>;
   };
   windowControls: {
-    reloadApp?: () => Promise<boolean>;
-    setTheme?: (theme: 'light' | 'dark') => Promise<'light' | 'dark'>;
-    openExternal?: (url: string) => Promise<boolean>;
+    reloadApp: () => Promise<boolean>;
+    setTheme: (theme: 'light' | 'dark') => Promise<'light' | 'dark'>;
+    openExternal: (url: string) => Promise<boolean>;
     toggleFullscreen: () => Promise<boolean>;
-    minimizeToTray?: () => Promise<boolean>;
-    getTrayPrefs?: () => Promise<ElectronTrayPrefs>;
-    saveTrayPrefs?: (prefs: Partial<ElectronTrayPrefs>) => Promise<ElectronTrayPrefs>;
+    minimizeToTray: () => Promise<boolean>;
+    getTrayPrefs: () => Promise<ElectronTrayPrefs>;
+    saveTrayPrefs: (prefs: Partial<ElectronTrayPrefs>) => Promise<ElectronTrayPrefs>;
   };
-  notifications?: {
+  notifications: {
     sendAlert: (payload: { title: string; body: string }) => Promise<boolean>;
   };
-  updater?: {
+  updater: {
     getState: () => Promise<ElectronUpdaterState | null>;
     getPrefs: () => Promise<ElectronUpdaterPrefs>;
     savePrefs: (prefs: Partial<ElectronUpdaterPrefs>) => Promise<ElectronUpdaterPrefs>;
@@ -177,7 +177,8 @@ export interface ElectronAPI {
 
 declare global {
   interface Window {
-    electronAPI?: ElectronAPI;
+    /** Always present at runtime: the app refuses to start outside Electron (see main.tsx). */
+    electronAPI: ElectronAPI;
   }
 }
 

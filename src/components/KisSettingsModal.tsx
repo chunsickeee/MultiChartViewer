@@ -31,6 +31,7 @@ export const KisSettingsModal: React.FC<KisSettingsModalProps> = ({
   const [appKey, setAppKey] = useState('');
   const [appSecret, setAppSecret] = useState('');
   const [isPaper, setIsPaper] = useState(false);
+  const [kisNotice, setKisNotice] = useState<string | null>(null);
 
   // Tray state
   const [minimizeToTray, setMinimizeToTray] = useState(true);
@@ -57,6 +58,15 @@ export const KisSettingsModal: React.FC<KisSettingsModalProps> = ({
   useEffect(() => {
     getKisStatus(true).then((s) => {
       setIsPaper(s.isPaper);
+      if (s.needsReentry) {
+        setKisNotice(
+          '저장된 KIS 키를 이 PC에서 복호화할 수 없습니다(다른 PC/계정에서 복사된 설정). 키를 다시 입력해 주세요.'
+        );
+      } else if (s.insecureStorage) {
+        setKisNotice('OS 암호화 저장소를 사용할 수 없어 KIS 키가 암호화되지 않은 상태로 저장되어 있습니다.');
+      } else {
+        setKisNotice(null);
+      }
     });
     window.electronAPI?.windowControls?.getTrayPrefs?.().then((prefs) => {
       setMinimizeToTray(prefs.minimizeToTray);
@@ -169,6 +179,21 @@ export const KisSettingsModal: React.FC<KisSettingsModalProps> = ({
                 현재 미국주식·국내주식 차트 및 검색은 API 키 없이 Yahoo Finance를 통해 이용하실 수 있습니다.
               </span>
             </div>
+
+            {kisNotice && (
+              <div
+                style={{
+                  fontSize: 12,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(242, 54, 69, 0.1)',
+                  border: '1px solid rgba(242, 54, 69, 0.35)',
+                  color: 'var(--mcv-text)',
+                }}
+              >
+                {kisNotice}
+              </div>
+            )}
 
             <label
               style={{

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { writeFileAtomic } from './jsonStore.cjs';
 
 export interface CatalogSymbolItem {
   symbol: string;
@@ -86,22 +87,11 @@ export class SymbolCatalogStore {
   }
 
   private async writeDisk(entry: SymbolCatalogCacheFile): Promise<void> {
-    await fs.promises.mkdir(this.catalogDir, { recursive: true });
-    const filePath = this.getFilePath(entry.source);
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      await fs.promises.writeFile(tmpPath, JSON.stringify(entry), 'utf-8');
-      await fs.promises.rename(tmpPath, filePath);
-    } catch (err) {
-      await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
-      throw err;
-    }
+    await writeFileAtomic(this.getFilePath(entry.source), JSON.stringify(entry));
   }
 
   public async getBinanceCatalog(
-    forceRefresh = false,
-    apiKey?: string,
-    useTestnet = false
+    forceRefresh = false
   ): Promise<{ symbols: CatalogSymbolItem[]; updatedAt: number; fromCache: boolean }> {
     const cached = await this.readDisk('BINANCE');
     const isFresh =
@@ -118,7 +108,7 @@ export class SymbolCatalogStore {
     }
 
     try {
-      const refreshed = await this.fetchAndCacheBinance(apiKey, useTestnet);
+      const refreshed = await this.fetchAndCacheBinance();
       return {
         symbols: refreshed.symbols,
         updatedAt: refreshed.updatedAt,
@@ -136,22 +126,13 @@ export class SymbolCatalogStore {
     }
   }
 
-  private async fetchAndCacheBinance(
-    apiKey?: string,
-    useTestnet = false
-  ): Promise<SymbolCatalogCacheFile> {
+  private async fetchAndCacheBinance(): Promise<SymbolCatalogCacheFile> {
     if (this.inflightBinance) return this.inflightBinance;
 
     this.inflightBinance = (async () => {
-      const restBase = useTestnet
-        ? 'https://testnet.binance.vision/api/v3'
-        : 'https://api.binance.com/api/v3';
-      const headers: Record<string, string> = {};
-      if (apiKey?.trim()) {
-        headers['X-MBX-APIKEY'] = apiKey.trim();
-      }
-
-      const res = await fetch(`${restBase}/exchangeInfo`, { headers });
+      const res = await fetch('https://api.binance.com/api/v3/exchangeInfo', {
+        signal: AbortSignal.timeout(15_000),
+      });
       if (!res.ok) {
         throw new Error(`Binance exchangeInfo HTTP ${res.status}`);
       }
