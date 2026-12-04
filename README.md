@@ -11,28 +11,17 @@
 - **보조지표 & 드로잉 도구**: 이동평균선(`MA 5/20/60/120`), 볼린저 밴드(`BB`), 일목균형표(`Ichimoku Cloud`), `RSI (14)`, `ADX / DMI (14)`, 거래량, 추세선/피보나치/텍스트/자석 모드 등 드로잉 툴바
 - **관심종목(Watchlist) & 실시간 시세**: Binance 전체 심볼 카탈로그 디스크 캐시 검색, 사용자 섹션 추가·이름 변경·접기·드래그 정렬, WebSocket 실시간 등락 틱 플래시
 - **가격 알림(Alerts) & 시스템 트레이**: 목표가 교차 실시간 감지, Windows 시스템 알림 발송, 미확인 로그 레드닷 배지, 최소화/닫기 시 시스템 트레이 상주
-- **로컬 캔들 캐싱 및 포터블 저장**: `userData`(`MultiChartViewer-Data` / `portable-data`)에 과거 봉·카탈로그·설정·워크스페이스 상태 증분 캐싱
+- **로컬 캔들 캐싱 및 포터블 저장**: `userData`(`MultiChartViewer-Data`)에 과거 봉·카탈로그·설정·워크스페이스 상태 증분 캐싱
+- **인앱 업데이트 지원**: GitHub Releases 기반 새 버전 확인·다운로드 및 기존 `MultiChartViewer-Data`를 유지한 포터블 업데이트 적용
 
 ---
 
-## 실행 및 빌드 방법
+## 다운로드 및 실행 방법 (Windows 무설치)
 
-### 1) 데스크톱 앱 개발 모드 실행 (Electron + Vite HMR)
-```bash
-npm install
-npm run dev:electron
-```
-
-### 2) 프로덕션 빌드 (TypeScript + Vite + Electron 메인)
-```bash
-npm run build
-```
-
-### 3) Windows 무설치(ZIP) 패키징
-```bash
-npm run dist
-```
-빌드 결과물은 `release/` 폴더에 생성됩니다 (`MultiChartViewer-<version>-portable.zip` 및 `win-unpacked/MultiChartViewer.exe`). 압축을 한 번만 풀고 `MultiChartViewer.exe`를 실행하면 대기 시간 없이 즉시 실행되며, 데이터는 같은 폴더의 `MultiChartViewer-Data/`에 저장됩니다.
+1. [GitHub Releases](https://github.com/chunsickeee/MultiChartViewer/releases) 페이지에서 최신 버전의 `MultiChartViewer-*-portable.zip` 파일을 다운로드합니다.
+2. 원하는 폴더에 압축을 해제한 뒤 `MultiChartViewer.exe`를 실행합니다. (별도 설치 과정 없이 바로 실행됩니다.)
+3. 관심종목, 드로잉, 차트 설정, 캔들 캐시 등 모든 사용자 데이터는 실행 파일과 같은 폴더의 `MultiChartViewer-Data/`에 저장되므로 폴더째 이동하거나 백업할 수 있습니다.
+4. 새 버전이 출시되면 앱 우측 상단 **설정(⚙) → 업데이트** 탭(또는 상단 업데이트 배지)에서 다운로드 및 재시작으로 기존 데이터를 유지한 채 업데이트할 수 있습니다.
 
 ---
 
