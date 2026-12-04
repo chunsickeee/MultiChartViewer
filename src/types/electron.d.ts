@@ -50,6 +50,37 @@ export interface ElectronTrayPrefs {
   closeToTray: boolean;
 }
 
+export type ElectronUpdaterStatusKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'ready'
+  | 'error';
+
+export interface ElectronUpdaterState {
+  status: ElectronUpdaterStatusKind;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  assetName?: string;
+  assetSize?: number;
+  downloadPercent?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  message?: string;
+  isPackaged: boolean;
+  lastCheckedAt?: number;
+}
+
+export interface ElectronUpdaterPrefs {
+  autoCheckUpdates: boolean;
+}
+
 export interface ElectronYahooChartResponse {
   bars: CandleBar[];
   meta: {
@@ -132,6 +163,15 @@ export interface ElectronAPI {
   };
   notifications?: {
     sendAlert: (payload: { title: string; body: string }) => Promise<boolean>;
+  };
+  updater?: {
+    getState: () => Promise<ElectronUpdaterState | null>;
+    getPrefs: () => Promise<ElectronUpdaterPrefs>;
+    savePrefs: (prefs: Partial<ElectronUpdaterPrefs>) => Promise<ElectronUpdaterPrefs>;
+    check: () => Promise<ElectronUpdaterState>;
+    download: () => Promise<ElectronUpdaterState>;
+    install: () => Promise<{ ok: boolean; message?: string }>;
+    onStatus: (callback: (state: ElectronUpdaterState) => void) => () => void;
   };
 }
 

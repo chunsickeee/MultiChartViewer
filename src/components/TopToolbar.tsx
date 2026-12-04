@@ -75,6 +75,8 @@ interface TopToolbarProps {
   onToggleSyncCrosshair: () => void;
   onToggleSyncTimeframe: () => void;
   onOpenSettings: () => void;
+  onOpenUpdateModal?: () => void;
+  updateBadgeVersion?: string | null;
   onFullscreen: () => void;
   onTakeSnapshot: () => void;
   onReloadApp: () => void;
@@ -137,6 +139,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onToggleSyncCrosshair,
   onToggleSyncTimeframe,
   onOpenSettings,
+  onOpenUpdateModal,
+  updateBadgeVersion,
   onFullscreen,
   onTakeSnapshot,
   onReloadApp,
@@ -586,13 +590,47 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           <RotateCw size={15} />
         </button>
+        {updateBadgeVersion && onOpenUpdateModal && (
+          <button
+            className="mcv-btn"
+            onClick={onOpenUpdateModal}
+            title={`새 업데이트 v${updateBadgeVersion} 확인 및 설치`}
+            style={{
+              fontSize: 11.5,
+              fontWeight: 600,
+              padding: '0 8px',
+              background: 'var(--mcv-accent-soft)',
+              color: 'var(--mcv-accent)',
+              border: '1px solid rgba(41, 98, 255, 0.3)',
+            }}
+          >
+            v{updateBadgeVersion} 업데이트
+          </button>
+        )}
         <button
           className="mcv-btn"
-          style={{ padding: '0 6px' }}
+          style={{ padding: '0 6px', position: 'relative' }}
           onClick={onOpenSettings}
-          title="설정 (KIS API / 시스템 트레이)"
+          title={
+            updateBadgeVersion
+              ? `설정 (새 업데이트 v${updateBadgeVersion} 있음)`
+              : '설정 (KIS API / 시스템 트레이 / 업데이트)'
+          }
         >
           <Settings size={15} />
+          {updateBadgeVersion && (
+            <span
+              style={{
+                position: 'absolute',
+                top: 4,
+                right: 4,
+                width: 6,
+                height: 6,
+                borderRadius: '50%',
+                background: 'var(--mcv-accent)',
+              }}
+            />
+          )}
         </button>
         <button
           className="mcv-btn"

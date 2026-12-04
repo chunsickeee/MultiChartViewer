@@ -27,7 +27,7 @@ import { LeftDrawingToolbar } from './components/LeftDrawingToolbar';
 import { ChartGrid } from './components/ChartGrid';
 import { RightPanelMode, WatchlistPanel } from './components/WatchlistPanel';
 import { SymbolSearchModal } from './components/SymbolSearchModal';
-import { KisSettingsModal } from './components/KisSettingsModal';
+import { KisSettingsModal, SettingsTab } from './components/KisSettingsModal';
 import { DEFAULT_MA_SETTINGS, MaSettingsModal } from './components/MaSettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { BottomBar, ChartRangeKey } from './components/BottomBar';
@@ -35,6 +35,7 @@ import { GoToDateModal } from './components/GoToDateModal';
 import { CreateAlertModal, formatAlertConditionLabel } from './components/CreateAlertModal';
 import { formatPrice } from './utils/indicators';
 import { DrawingObject, DrawingToolId, ToolbarControlState } from './types/drawings';
+import { ElectronUpdaterState } from './types/electron';
 
 const DRAWINGS_STORAGE_KEY = 'mcv_drawings_v1';
 const LEGACY_DRAWINGS_STORAGE_KEY = 'tv_drawings_v1';
@@ -415,7 +416,8 @@ export function App() {
     fromCache: false,
     loading: false,
   });
-  const [showKisSettings, setShowKisSettings] = useState(false);
+  const [settingsModalTab, setSettingsModalTab] = useState<SettingsTab | null>(null);
+  const [updaterState, setUpdaterState] = useState<ElectronUpdaterState | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showGoToModal, setShowGoToModal] = useState(false);
   const [rightPanelMode, setRightPanelMode] = useState<RightPanelMode>(
@@ -1293,6 +1295,22 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    const api = window.electronAPI?.updater;
+    if (!api) return;
+    let active = true;
+    api.getState().then((st) => {
+      if (active && st) setUpdaterState(st);
+    });
+    const unsubscribe = api.onStatus((st) => {
+      if (active) setUpdaterState(st);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   const handleFullscreen = () => {
     if (window.electronAPI?.windowControls) {
       window.electronAPI.windowControls.toggleFullscreen();
@@ -1362,7 +1380,13 @@ export function App() {
         onRedo={handleRedo}
         onToggleSyncCrosshair={() => setSyncCrosshair((v) => !v)}
         onToggleSyncTimeframe={() => setSyncTimeframe((v) => !v)}
-        onOpenSettings={() => setShowKisSettings(true)}
+        onOpenSettings={() => setSettingsModalTab('KIS')}
+        onOpenUpdateModal={() => setSettingsModalTab('UPDATE')}
+        updateBadgeVersion={
+          updaterState?.status === 'available' || updaterState?.status === 'ready'
+            ? updaterState.latestVersion ?? null
+            : null
+        }
         onFullscreen={handleFullscreen}
         onTakeSnapshot={handleTakeSnapshot}
         onReloadApp={handleReloadApp}
@@ -1552,9 +1576,11 @@ export function App() {
         />
       )}
 
-      {showKisSettings && (
+      {settingsModalTab && (
         <KisSettingsModal
-          onClose={() => setShowKisSettings(false)}
+          initialTab={settingsModalTab}
+          updaterState={updaterState}
+          onClose={() => setSettingsModalTab(null)}
           onSaved={() => setReloadNonce((n) => n + 1)}
         />
       )}

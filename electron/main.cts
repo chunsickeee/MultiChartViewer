@@ -18,6 +18,7 @@ import { CandleCacheKey, CandleCacheStore, CachedCandleBar } from './candleCache
 import { KisClient, KisConfig } from './kisClient.cjs';
 import { SymbolCatalogStore } from './symbolCatalog.cjs';
 import { createAppTrayIcon } from './trayIcon.cjs';
+import { PortableUpdater, UpdaterPrefs } from './updater.cjs';
 import { YahooClient } from './yahooClient.cjs';
 
 /**
@@ -285,6 +286,7 @@ let binanceClient: BinanceClient | null = null;
 let candleCache: CandleCacheStore | null = null;
 let symbolCatalog: SymbolCatalogStore | null = null;
 let yahooClient: YahooClient | null = null;
+let portableUpdater: PortableUpdater | null = null;
 
 function loadTrayPrefs(userDataDir: string): void {
   trayPrefsPath = path.join(userDataDir, 'tray-prefs.json');
@@ -716,6 +718,34 @@ function registerIpcHandlers() {
     if (!yahooClient) throw new Error('Yahoo client not initialized');
     return yahooClient.fetchQuotes(Array.isArray(symbols) ? symbols : []);
   });
+
+  ipcMain.handle('updater:get-state', () => {
+    return portableUpdater?.getState() ?? null;
+  });
+
+  ipcMain.handle('updater:get-prefs', () => {
+    return portableUpdater?.getPrefs() ?? { autoCheckUpdates: true };
+  });
+
+  ipcMain.handle('updater:save-prefs', (_event, next: Partial<UpdaterPrefs>) => {
+    if (!portableUpdater) throw new Error('Updater not initialized');
+    return portableUpdater.savePrefs(next ?? {});
+  });
+
+  ipcMain.handle('updater:check', () => {
+    if (!portableUpdater) throw new Error('Updater not initialized');
+    return portableUpdater.checkForUpdates();
+  });
+
+  ipcMain.handle('updater:download', () => {
+    if (!portableUpdater) throw new Error('Updater not initialized');
+    return portableUpdater.downloadUpdate();
+  });
+
+  ipcMain.handle('updater:install', () => {
+    if (!portableUpdater) throw new Error('Updater not initialized');
+    return portableUpdater.installAndRestart();
+  });
 }
 
 app.on('second-instance', () => {
@@ -736,10 +766,27 @@ app.whenReady().then(() => {
   candleCache = new CandleCacheStore(userDataDir);
   symbolCatalog = new SymbolCatalogStore(userDataDir);
   yahooClient = new YahooClient();
+  portableUpdater = new PortableUpdater(
+    userDataDir,
+    (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updater:status', state);
+      }
+    },
+    () => {
+      isQuitting = true;
+    }
+  );
   registerIpcHandlers();
   createSystemTray();
   createSplashWindow();
   createWindow();
+
+  if (portableUpdater.getPrefs().autoCheckUpdates) {
+    setTimeout(() => {
+      portableUpdater?.checkForUpdates().catch(() => {});
+    }, 4000);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

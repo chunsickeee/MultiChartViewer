@@ -96,4 +96,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
     sendAlert: (payload: { title: string; body: string }) =>
       ipcRenderer.invoke('notify:alert', payload),
   },
+  updater: {
+    getState: () => ipcRenderer.invoke('updater:get-state'),
+    getPrefs: () => ipcRenderer.invoke('updater:get-prefs'),
+    savePrefs: (prefs: { autoCheckUpdates?: boolean }) =>
+      ipcRenderer.invoke('updater:save-prefs', prefs),
+    check: () => ipcRenderer.invoke('updater:check'),
+    download: () => ipcRenderer.invoke('updater:download'),
+    install: () => ipcRenderer.invoke('updater:install'),
+    onStatus: (callback: (state: unknown) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: unknown) => callback(state);
+      ipcRenderer.on('updater:status', listener);
+      return () => {
+        ipcRenderer.removeListener('updater:status', listener);
+      };
+    },
+  },
 });
